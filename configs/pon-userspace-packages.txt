@@ -102,3 +102,8 @@ package/feeds/packages/docker-compose|docker-compose|optional
 # dockerd 硬依赖 ca-certificates（不是 ca-bundle），单独编一份放仓库，
 # 与镜像内置的 ca-bundle 文件名不冲突（后者只是合并的 ca-certificates.crt）。
 package/system/ca-certificates|ca-certificates|required
+
+# [CI 试验分支] iptables 三包：验证 prepare_kernel 能否在包流编出（正式分支暂不加）
+package/network/utils/iptables|iptables-nft|required
+package/network/utils/iptables|iptables-mod-extra|required
+package/network/utils/iptables|ip6tables-nft|required
