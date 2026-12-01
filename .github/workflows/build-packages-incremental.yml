@@ -50,6 +50,12 @@ on:
         default: 'all'
         type: string
 
+      prepare_kernel:
+        description: '准备内核头（uapi）：让 iptables 这类编期要 $(LINUX_DIR)/user_headers 的用户态包也能在包流编'
+        required: true
+        default: true
+        type: boolean
+
       source_mode:
         description: '源码对齐方式（已弃用：包流程只编应用层，恒用本仓 HEAD）'
         required: true
@@ -211,7 +217,8 @@ jobs:
           # 换 config（例如 WED 分支多打 NPU/WED 补丁、改 DRAM 布局）后结构体偏移/内核符号
           # 全部失配，装上去不能正常运行。因此这类包只能随固件一起编（fw-build.yml），
           # 不许进包流程。
-          hits=""
+          hits=""        # 真要编内核模块（KERNEL_MAKE / vmlinux），任何情况都拒
+          hdr_hits=""    # 只要 uapi 头（$(LINUX_DIR)），prepare_kernel=true 时放行
           defused=""
           for manifest in configs/pon-*.txt; do
             [ -f "$manifest" ] || continue
@@ -226,7 +233,12 @@ jobs:
               fi
               [ -n "$dir" ] && [ -f "$dir/Makefile" ] || continue
               hit=""
-              for pat in '$(LINUX_DIR)' '${LINUX_DIR}' '$(LINUX_KARCH)' 'vmlinux'; do
+              hdr=""
+              for pat in '$(LINUX_DIR)' '${LINUX_DIR}'; do
+                line=$(grep -nF -- "$pat" "$dir/Makefile" 2>/dev/null | head -n 2 || true)
+                [ -n "$line" ] && hdr="${hdr}      ${pat}: ${line}\n"
+              done
+              for pat in '$(LINUX_KARCH)' 'vmlinux'; do
                 line=$(grep -nF -- "$pat" "$dir/Makefile" 2>/dev/null | head -n 2 || true)
                 [ -n "$line" ] && hit="${hit}      ${pat}: ${line}\n"
               done
@@ -243,6 +255,8 @@ jobs:
               fi
               if [ -n "$hit" ]; then
                 hits="${hits}  ${manifest} :: ${apk} (${dir})\n${hit}"
+              elif [ -n "$hdr" ]; then
+                hdr_hits="${hdr_hits}  ${manifest} :: ${apk} (${dir})\n${hdr}"
               fi
             done < "$manifest"
           done
@@ -250,12 +264,22 @@ jobs:
             echo ">>> 预检放行（编译前会摘除 Makefile 里的内核编译段）："
             echo -e "$defused"
           fi
+          if [ -n "$hdr_hits" ]; then
+            if [ "${{ inputs.prepare_kernel }}" = "true" ]; then
+              echo ">>> 预检放行：以下包只读内核 uapi 头（prepare_kernel=true，编译前会 make target/linux/prepare）"
+              echo -e "$hdr_hits"
+            else
+              echo "::error::以下包编期要 $(LINUX_DIR) 派生物，需把 prepare_kernel 打开，或改随固件编："
+              echo -e "$hdr_hits"
+              exit 1
+            fi
+          fi
           if [ -n "$hits" ]; then
             echo "::error::清单内存在需要内核源码树的包，必须随固件（fw-build）编译，不能进包流程："
             echo -e "$hits"
             exit 1
           fi
-          echo ">>> 预检通过：清单内全部为纯用户态包"
+          echo ">>> 预检通过"
 
       - name: Prepare custom packages and patches
         run: |
@@ -740,6 +764,36 @@ jobs:
           make -j"$(nproc)" toolchain/compile
           make -j"$(nproc)" toolchain/compile
 
+
+      - name: Prepare kernel headers (uapi) for iptables-like packages
+        if: ${{ inputs.prepare_kernel }}
+        run: |
+          set -euo pipefail
+          # iptables / ip6tables 这类用户态包的 Makefile 会：
+          #   -include $(LINUX_DIR)/.config
+          #   -I$(LINUX_DIR)/user_headers/include
+          #   KERNEL_DIR=$(LINUX_DIR)/user_headers
+          # 包流不编内核，但可以把【uapi 头】单独装出来：先 prepare 出 $(LINUX_DIR)/.config，
+          # 再跑一次 headers_install。全过程不编内核本体，几分钟。
+          echo ">>> prepare 内核（只出 .config 与打补丁，不编译）"
+          make -j"$(nproc)" target/linux/prepare
+
+          KDIR=$(ls -d build_dir/target-*/linux-* 2>/dev/null | head -n 1)
+          [ -n "$KDIR" ] || { echo "::error::找不到 $(LINUX_DIR)"; exit 1; }
+          [ -f "$KDIR/.config" ] || { echo "::error::$KDIR/.config 不存在，prepare 没成功"; exit 1; }
+          echo ">>> LINUX_DIR = $KDIR"
+
+          if [ ! -f "$KDIR/user_headers/include/linux/if.h" ]; then
+            echo ">>> headers_install -> $KDIR/user_headers"
+            make -C "$KDIR" -j"$(nproc)" \
+              ARCH=arm64 \
+              CROSS_COMPILE="$PWD/staging_dir/host/bin/aarch64-openwrt-linux-" \
+              INSTALL_HDR_PATH="$PWD/$KDIR/user_headers" \
+              headers_install
+          fi
+          test -f "$KDIR/user_headers/include/linux/if.h" \
+            || { echo "::error::uapi 头没落地：$KDIR/user_headers"; exit 1; }
+          echo ">>> uapi 头就绪：$KDIR/user_headers/include"
 
       - name: List kmod requirements (kmod 由固件流程编译)
         run: |
