@@ -471,131 +471,82 @@ jobs:
           #    清单第二列是 apk 文件名（可能带 ABI 后缀或为虚拟名），符号一律经
           #    scripts/pkg-name-map.sh 映射后再写 .config；符号是否存在由 oldconfig 后的
           #    .config 硬校验判定（映射覆盖不到的真名错误会在此报红，不静默丢）。
-          # 依赖闭包：清单包只写 =m 不会带出依赖，而 ffmpeg / curl / jsonfilter 这类
-          # select 依赖也不会自己出现；依赖不成立时 oldconfig 会把清单包静默清回 not set
-          #（incremental #72/#73 的 camwatch）。这里按 tmp/.packageinfo 的 Depends 递归
-          # 展开成 =m；不带 PACKAGE_ 的裸符号只白名单置 =y（如 FFMPEG_PROGRAMS）。
-          if [ -f tmp/.packageinfo ]; then
-            python3 - "${only_pkgs:-all}" configs/pon-userspace-packages.txt configs/pon-extra-packages.txt <<'PY'
-          import re, os, sys
-
-          BARE_OK = {'FFMPEG_PROGRAMS'}
-          only = sys.argv[1] if len(sys.argv) > 1 else 'all'
-
-          menus = set()
-          try:
-              for line in open('tmp/.config-package.in', encoding='utf-8', errors='replace'):
-                  m = re.match(r'\s*(?:menu)?config\s+(\S+)', line)
-                  if m:
-                      menus.add(m.group(1))
-          except FileNotFoundError:
-              pass
-
-          entries, provides, cur = {}, {}, None
-          for line in open('tmp/.packageinfo', encoding='utf-8', errors='replace'):
-              line = line.rstrip('\n')
-              if line.startswith('Package: '):
-                  cur = line.split(': ', 1)[1].strip()
-                  entries.setdefault(cur, [])
-              elif line.startswith('Depends: ') and cur:
-                  deps = []
-                  for tok in re.split(r'[,\s]+', line.split(': ', 1)[1]):
-                      tok = tok.strip().lstrip('+@')
-                      if not tok:
-                          continue
-                      if ':' in tok:
-                          tok = tok.split(':', 1)[1]
-                      tok = re.sub(r'\(.*?\)', '', tok).strip()
-                      if tok:
-                          deps.append(tok)
-                  entries[cur] = deps
-              elif line.startswith('Provides: ') and cur:
-                  for tok in re.split(r'[,\s]+', line.split(': ', 1)[1]):
-                      tok = tok.strip()
-                      if tok:
-                          provides.setdefault(tok, []).append(cur)
-              elif not line.strip():
-                  cur = None
-
-          targets = []
-          for path in sys.argv[2:]:
-              if not os.path.exists(path):
-                  continue
-              for line in open(path, encoding='utf-8'):
-                  line = line.strip()
-                  if not line or line.startswith('#'):
-                      continue
-                  parts = line.split('|')
-                  if len(parts) >= 2 and parts[1].strip():
-                      nm = parts[1].strip()
-                      if only != 'all' and nm not in [x.strip() for x in only.split(',')]:
-                          continue
-                      targets.append(nm)
-
-          def has_sym(n):
-              return ('PACKAGE_' + n) in menus or n in menus
-
-          alias = {}
-          for t in targets:
-              if ('PACKAGE_' + t) in menus:
-                  continue
-              cands = [c for c in provides.get(t, []) if has_sym(c)]
-              if cands:
-                  alias[t] = cands[0]
-
-          seen, stack = set(), [alias.get(t, t) for t in targets]
-          while stack:
-              n = stack.pop()
-              if n in seen:
-                  continue
-              seen.add(n)
-              for d in entries.get(n, []):
-                  if d.startswith('kmod-'):
-                      continue
-                  if d not in seen:
-                      stack.append(d)
-
-          lines = []
-          for n in sorted(seen):
-              if ('PACKAGE_' + n) in menus:
-                  lines.append('m|' + n)
-              elif n in menus and n in BARE_OK:
-                  lines.append('y|' + n)
-          with open('/tmp/closure2.txt', 'w', encoding='utf-8') as fh:
-              fh.write('\n'.join(lines) + ('\n' if lines else ''))
-          print('>>> 依赖闭包：%d 个包可落 =m，%d 个裸符号'
-                % (len([l for l in lines if l.startswith('m|')]),
-                   len([l for l in lines if l.startswith('y|')])))
-          PY
-            added=0; bare=0
-            while IFS='|' read -r kind name; do
-              [ -n "${name:-}" ] || continue
-              if [ "$kind" = "m" ]; then
-                if grep -q "^CONFIG_PACKAGE_${name}=" .config; then
-                  grep -q "^CONFIG_PACKAGE_${name}=m" .config || {
-                    sed -i "s/^CONFIG_PACKAGE_${name}=.*/CONFIG_PACKAGE_${name}=m/" .config
-                    added=$((added+1))
-                  }
-                else
-                  printf 'CONFIG_PACKAGE_%s=m\n' "$name" >> .config
-                  added=$((added+1))
-                fi
-              else
-                if ! grep -q "^CONFIG_${name}=y" .config; then
-                  printf 'CONFIG_%s=y\n' "$name" >> .config
-                  bare=$((bare+1))
-                fi
-              fi
-            done < /tmp/closure2.txt
-            echo ">>> 闭包落地：新加 =m ${added} 个、裸符号 ${bare} 个"
-          else
-            echo "::warning::没有 tmp/.packageinfo，跳过依赖闭包"
-          fi
           . scripts/pkg-name-map.sh
           only_pkgs="${{ inputs.only }}"
           selmiss=""
+          selmissym=""
+          # 依赖闭包：清单包的运行期依赖若在 .config 里没选中，oldconfig 会把本包静默清回
+          # not set（r38 的 camwatch：依赖 ffmpeg / curl / jsonfilter 均未选中 → 被丢弃）。
+          # 依赖列表取自刚重建的 tmp/.config-package.in（此时 Makefile 的 +kmod-* 已摘掉，
+          # 元数据里不再有内核依赖）；kmod / kernel 类一律跳过（由固件流程提供）。
+          : > /tmp/sel-seen.txt
+          dep_skip() {
+            case "$1" in kmod-*|kernel|gpio-button-hotplug|appfilter|open-app-filter|oaf) return 0 ;; esac
+            return 1
+          }
+          dep_deps() {
+            # 只取「depends on PACKAGE_x」会漏两类依赖（incremental #73 的 camwatch）：
+            #   1) select PACKAGE_x —— 运行期硬依赖（ffmpeg/curl/jsonfilter 就是这么漏的）；
+            #   2) depends on !(COND) || PACKAGE_x —— 条件依赖写成多 token，旧正则只认第一个词。
+            # 所以这里把整段里的 PACKAGE_ 符号全部榨出来；不带 PACKAGE_ 的裸符号只认白名单
+            # （FFMPEG_PROGRAMS 这类控制包本身是否存在的开关，=y 是安全的；BUILD_PATENTED 之类不碰）。
+            awk -v sym="$1" '
+              $0 ~ ("^[[:space:]]*(menu)?config PACKAGE_" sym "[[:space:]]*$") {inside=1; next}
+              inside && /^[[:space:]]*(menu)?config / {inside=0}
+              inside && $1=="select" {
+                t=$2; sub(/^PACKAGE_/, "", t); print t; next
+              }
+              inside && $1=="depends" && $2=="on" {
+                line=$0
+                while (match(line, /PACKAGE_[A-Za-z0-9_+.-]+/)) {
+                  t=substr(line, RSTART+8, RLENGTH-8); print t
+                  line=substr(line, RSTART+RLENGTH)
+                }
+                if ($0 ~ /^[[:space:]]*depends on [A-Za-z0-9_]+[[:space:]]*$/) print "BARE:" $3
+              }
+            ' tmp/.config-package.in 2>/dev/null || true
+          }
+
+          sel_dep() {
+            d_sym="$1"; d_depth="$2"
+            [ -n "$d_sym" ] || return 0
+            # 裸符号（dep_deps 用 BARE: 前缀标出）：只允许白名单里的构建开关置 =y。
+            case "$d_sym" in
+              BARE:*)
+                d_sym="${d_sym#BARE:}"
+                case "$d_sym" in
+                  FFMPEG_PROGRAMS) ;;
+                  *) return 0 ;;
+                esac
+                if ! grep -q "^CONFIG_${d_sym}=y" .config; then
+                  sed -i "/^CONFIG_${d_sym}=/d; /^# CONFIG_${d_sym} is not set/d" .config
+                  printf 'CONFIG_%s=y\n' "$d_sym" >> .config
+                  echo ">>> 补选裸符号 ${d_sym}=y（深度 ${d_depth}）"
+                fi
+                return 0
+                ;;
+            esac
+            dep_skip "$d_sym" && return 0
+            grep -qxF "$d_sym" /tmp/sel-seen.txt 2>/dev/null && return 0
+            echo "$d_sym" >> /tmp/sel-seen.txt
+            if ! grep -qE "^[[:space:]]*(menu)?config PACKAGE_${d_sym}[[:space:]]*$" tmp/.config-package.in 2>/dev/null; then
+              echo ">>> 依赖符号不在包元数据里，跳过：${d_sym}"
+              return 0
+            fi
+            if ! grep -qE "^CONFIG_PACKAGE_${d_sym}=[ym]$" .config; then
+              sed -i "/^CONFIG_PACKAGE_${d_sym}=/d; /^# CONFIG_PACKAGE_${d_sym} is not set/d" .config
+              printf 'CONFIG_PACKAGE_%s=m\n' "$d_sym" >> .config
+              echo ">>> 补选依赖 ${d_sym}=m（深度 ${d_depth}）"
+            fi
+            [ "$d_depth" -lt 12 ] || return 0
+            for d_next in $(dep_deps "$d_sym"); do
+              sel_dep "$d_next" $((d_depth+1))
+            done
+            return 0
+          }
           manifest=configs/pon-userspace-packages.txt
-          while IFS='|' read -r pkgpath pkgname pkgreq; do
+          sym_list=""
+          while IFS='|' read -r pkgpath pkgname pkgreq || [ -n "${pkgpath:-}" ]; do
             [ -n "${pkgpath:-}" ] || continue
             case "$pkgpath" in \#*) continue ;; esac
             if [ "$only_pkgs" != "all" ]; then
@@ -603,22 +554,109 @@ jobs:
             fi
             [ -d "$pkgpath" ] || continue
             sym=$(pkg_sym_for "$pkgname")
-            grep -qE "^CONFIG_PACKAGE_${sym}=[ym]$" .config && continue
-            sed -i "/^CONFIG_PACKAGE_${sym}=/d; /^# CONFIG_PACKAGE_${sym} is not set/d" .config
-            printf 'CONFIG_PACKAGE_%s=m\n' "$sym" >> .config
-            if [ "$sym" = "$pkgname" ]; then
-              echo ">>> 显式选中清单包 ${pkgname}=m"
-            else
-              echo ">>> 显式选中清单包 ${pkgname} -> ${sym}=m（apk 文件名 $(pkg_apk_for "$pkgname")）"
+            sym_list="$sym_list $sym"
+            if ! grep -qE "^CONFIG_PACKAGE_${sym}=[ym]$" .config; then
+              sed -i "/^CONFIG_PACKAGE_${sym}=/d; /^# CONFIG_PACKAGE_${sym} is not set/d" .config
+              printf 'CONFIG_PACKAGE_%s=m\n' "$sym" >> .config
+              if [ "$sym" = "$pkgname" ]; then
+                echo ">>> 显式选中清单包 ${pkgname}=m"
+              else
+                echo ">>> 显式选中清单包 ${pkgname} -> ${sym}=m（apk 文件名 $(pkg_apk_for "$pkgname")）"
+              fi
             fi
+            sel_dep "$sym" 1
           done < "$manifest"
           timeout 900 bash -c 'yes "" | make oldconfig' >/tmp/pkg-oldconfig-sel.log 2>&1 || {
             tail -n 40 /tmp/pkg-oldconfig-sel.log
             echo "::error::清单包选择同步失败（oldconfig）"
             exit 1
           }
+          # 缓存树上新加入的包目录（r38/r39 的 camwatch）：scan.mk 生成的
+          # tmp/info/.files-packageinfo.mk 是「先 include 后重建」，单次 make 只认旧规则，
+          # 新包既不进 tmp/.packageinfo、也就不进 tmp/.config-package.in —— Kconfig 里没有
+          # 这个符号，oldconfig 会把 CONFIG_PACKAGE_<新包>=m 静默清掉（报成「包名不存在或
+          # 依赖不可选」）。所以再跑一遍 oldconfig 让新规则生效；符号仍缺就清 tmp/info 全量重扫。
+          timeout 900 bash -c 'yes "" | make oldconfig' >/tmp/pkg-oldconfig-sel2.log 2>&1 || true
+          meta_miss=""
+          for s in $sym_list; do
+            if ! grep -qE "^[[:space:]]*(menu)?config PACKAGE_${s}[[:space:]]*$" tmp/.config-package.in; then
+              meta_miss="$meta_miss $s"
+              echo ">>> [diag] ${s} 未精确命中，近似行（cat -A 看隐藏字符）："
+              grep -n "PACKAGE_${s}" tmp/.config-package.in 2>/dev/null | head -n 5 | cat -A || true
+            fi
+          done
+          if [ -n "$meta_miss" ]; then
+            echo ">>> 包元数据缺这些清单包符号，强制全量重扫：${meta_miss}"
+          # 元数据重建：必须连扫描缓存一起清（tmp/info 里的 .scan-*.stamp 与 .files-*）。
+          # 只删 tmp/.packageinfo 时，prepare-tmpinfo 的 scan_unchanged 会走「未变化」快
+          # 路径、不重新 dump，于是 .config-package.in 变成空壳 → 清单包符号全部判缺
+          #（incremental #68 实证）。这里显式 prepare-tmpinfo + oldconfig，并硬门控定义数。
+          # 关键：不能删掉整个 tmp/info 目录。scan.mk 要在 tmp/info 下新建
+          # .overrides-*/ .files-*/ .packageinfo-* 片段，目录不存在时 touch/find 失败、
+          # FILELIST 为空，tmp/.packageinfo 被写成空文件（退出码仍 0）→ PACKAGE 定义 0 个
+          #（incremental #69 实证：prepare-tmpinfo “成功”但定义数 0）。
+          # 正确做法：保留目录，只清陈旧缓存与 stamp，让 scan.mk 全量重扫。
+          rm -rf tmp/info && mkdir -p tmp/info
+          rm -f tmp/.packageinfo tmp/.packagedeps tmp/.packageauxvars \
+                tmp/.packageusergroup tmp/.config-package.in \
+                tmp/.config-feeds.in tmp/.config-target.in
+          timeout 1800 bash -c 'make -s prepare-tmpinfo' >/tmp/pkg-tmpinfo.log 2>&1 || {
+            tail -n 40 /tmp/pkg-tmpinfo.log
+            echo "::error::prepare-tmpinfo 失败（包元数据无法重建）"
+            exit 1
+          }
+          pkgmeta_lines=$(wc -l < tmp/.packageinfo 2>/dev/null || echo 0)
+          echo ">>> tmp/.packageinfo 行数 ${pkgmeta_lines}"
+          [ "${pkgmeta_lines:-0}" -ge 10000 ] || {
+            echo "--- prepare-tmpinfo 日志尾部"
+            tail -n 60 /tmp/pkg-tmpinfo.log 2>/dev/null || true
+            echo "--- tmp/info 现场"
+            ls -l tmp/info 2>/dev/null | tail -n 20 || true
+            echo "::error::包扫描未生效（tmp/.packageinfo 仅 ${pkgmeta_lines:-0} 行，scan.mk 未真正扫描）"
+            exit 1
+          }
+          timeout 900 bash -c 'yes "" | make oldconfig' >/tmp/pkg-oldconfig-rebuild.log 2>&1 || {
+            tail -n 60 /tmp/pkg-oldconfig-rebuild.log
+            echo "::error::包元数据同步失败（oldconfig）"
+            exit 1
+          }
+          # package-metadata.pl 输出的包定义行是 "\tconfig PACKAGE_x"（带一个 TAB 缩进），
+          # 用 '^config PACKAGE_' 匹配永远 0 条（#68/#69/#20 的“符号全缺/定义 0 个”都是这个正则假警报）。
+          # Kconfig 里缩进无语义，直接把行首缩进抹平，后面所有 ^config PACKAGE_ 判断与 awk 块提取才成立。
+          sed -i -E 's/^[[:space:]]+(menuconfig|config) PACKAGE_/\1 PACKAGE_/' tmp/.config-package.in 2>/dev/null || true
+          pkgdefs=$(grep -cE '^[[:space:]]*(menu)?config PACKAGE_' tmp/.config-package.in 2>/dev/null || true)
+          echo ">>> 包元数据重建：PACKAGE 定义 ${pkgdefs:-0} 个"
+          [ "${pkgdefs:-0}" -ge 5000 ] || {
+            echo "::error::包元数据重建后定义过少（${pkgdefs:-0}），feeds 扫描未生效"
+            ls -l tmp/.config-package.in 2>/dev/null || true
+            exit 1
+          }
+            meta_miss=""
+            for s in $sym_list; do
+              if ! grep -qE "^[[:space:]]*(menu)?config PACKAGE_${s}[[:space:]]*$" tmp/.config-package.in; then
+              meta_miss="$meta_miss $s"
+              echo ">>> [diag] ${s} 未精确命中，近似行（cat -A 看隐藏字符）："
+              grep -n "PACKAGE_${s}" tmp/.config-package.in 2>/dev/null | head -n 5 | cat -A || true
+            fi
+            done
+            [ -z "$meta_miss" ] || { echo "::error::清单包符号始终不在包元数据里（Makefile 未扫描到或 dump 失败）:${meta_miss}"; exit 1; }
+          fi
+          # 二次 oldconfig / 重扫期间被清掉的 =m 在这里写回，再同步一次并重跑依赖闭包
+          for s in $sym_list; do
+            grep -qE "^CONFIG_PACKAGE_${s}=[ym]$" .config && continue
+            sed -i "/^CONFIG_PACKAGE_${s}=/d; /^# CONFIG_PACKAGE_${s} is not set/d" .config
+            printf 'CONFIG_PACKAGE_%s=m\n' "$s" >> .config
+            echo ">>> 重新写回清单包选择 ${s}=m"
+          done
+          : > /tmp/sel-seen.txt
+          for s in $sym_list; do sel_dep "$s" 1; done
           strip_pkg_sel
-          while IFS='|' read -r pkgpath pkgname pkgreq; do
+          timeout 900 bash -c 'yes "" | make oldconfig' >/tmp/pkg-oldconfig-sel3.log 2>&1 || {
+            tail -n 40 /tmp/pkg-oldconfig-sel3.log
+            echo "::error::清单包选择复同步失败（oldconfig）"
+            exit 1
+          }
+          while IFS='|' read -r pkgpath pkgname pkgreq || [ -n "${pkgpath:-}" ]; do
             [ -n "${pkgpath:-}" ] || continue
             case "$pkgpath" in \#*) continue ;; esac
             if [ "$only_pkgs" != "all" ]; then
@@ -626,9 +664,16 @@ jobs:
             fi
             [ -d "$pkgpath" ] || continue
             sym=$(pkg_sym_for "$pkgname")
-            grep -qE "^CONFIG_PACKAGE_${sym}=[ym]$" .config || selmiss="$selmiss ${pkgname}(符号 ${sym})"
+            grep -qE "^CONFIG_PACKAGE_${sym}=[ym]$" .config || { selmiss="$selmiss ${pkgname}(符号 ${sym})"; selmissym="$selmissym $sym"; }
           done < "$manifest"
-          [ -z "$selmiss" ] || { echo "::error::清单包在 .config 未被选中（包名不存在或依赖不可选）:${selmiss}"; exit 1; }
+          if [ -n "$selmiss" ]; then
+            echo "::error::清单包在 .config 未被选中（包名不存在或依赖不可选）:${selmiss}"
+            for s in $selmissym; do
+              echo "--- 元数据里的 PACKAGE_${s} ---"
+              grep -n -A12 -E "^(menu)?config PACKAGE_${s}" tmp/.config-package.in 2>/dev/null | head -n 30 || true
+            done
+            exit 1
+          fi
           echo ">>> 清单包全部已在 .config 选中（kmod/kernel/gpio 选择仍为 0）"
 
       # checkout 会把源码 mtime 刷成"现在"，而缓存解出来的产物保留旧 mtime，
