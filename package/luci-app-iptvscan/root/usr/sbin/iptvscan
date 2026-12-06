@@ -902,11 +902,28 @@ do_guard() {
 }
 
 do_guard_bg() {
-	prev=""
+	prev=""; edge=""; i=0
 	while :; do
-		out=$(do_guard 2>/dev/null)
-		[ "$out" != "$prev" ] && { logger -t iptvscan "guard: $out"; prev=$out; }
-		sleep 10
+		# 2 秒一拍的轻量检查：只看端口链路。机顶盒断电时 carrier=0，一上电 1~2 秒就变 1，
+		# 这个边沿比 DHCP 请求早十几秒，抢在它要地址之前让路，它开机就不会撞车。
+		c=$(cat "/sys/class/net/$(stb_port)/carrier" 2>/dev/null)
+		[ -n "${c:-}" ] || c=0
+		if [ "$edge" = "0" ] && [ "$c" = "1" ] && ip_held; then
+			do_release >/dev/null 2>&1
+			save_net
+			write_status idle "机顶盒上电，已让路" 0
+			out="action=yielded 端口链路回来了（机顶盒上电），已提前让路"
+			logger -t iptvscan "guard: $out"; prev=$out
+		fi
+		edge=$c
+
+		i=$((i + 1))
+		if [ "$i" -ge 5 ]; then
+			i=0
+			out=$(do_guard 2>/dev/null)
+			[ "$out" != "$prev" ] && { logger -t iptvscan "guard: $out"; prev=$out; }
+		fi
+		sleep 2
 	done
 }
 
