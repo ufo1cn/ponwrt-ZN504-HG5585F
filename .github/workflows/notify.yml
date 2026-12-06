@@ -2,11 +2,13 @@ name: CI 结果通知（飞书）
 
 on:
   workflow_run:
+    # 这里按工作流 name（不是文件名）匹配，改过 name 就会静默失配——
+    # 三条包流曾经用英文名，改名成「PonWrt 软件包编译（…）」后就不再有飞书卡片了。
     workflows:
       - "PonWrt 固件构建（全机型）"
-      - "Build Packages (userland only, incremental) manual"
-      - "Build Packages (legacy | 旧仓有、新仓无的用户态软件) manual"
-      - "Build Packages (extra C-class | iptv/nikki/passwall2/homeproxy) manual"
+      - "PonWrt 软件包编译（用户态增量）"
+      - "PonWrt 软件包编译（旧仓遗留）"
+      - "PonWrt 软件包编译（扩展 C 类）"
     types: [completed]
   workflow_dispatch: {}
 
