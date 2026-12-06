@@ -688,7 +688,10 @@ jobs:
             [ -n "$H8" ] && break
           done
           if [ -z "$H8" ]; then
-            H8=$(grep -h '^kernel_config_hash=' in/*/build-info.txt 2>/dev/null | head -n1 | cut -d= -f2 | cut -c1-8)
+            # 这条管道在「包流产物里没有 build-info.txt」时 grep 返回 1，配合 runner 默认的
+            # -e 与本步骤已开的 pipefail，会让整个步骤连后面的 ::error:: 都来不及打就静默 exit 1。
+            # 必须用 || true 兜住状态码（内核层为空本来就是合法情况）。
+            H8=$( { grep -h '^kernel_config_hash=' in/*/build-info.txt 2>/dev/null | head -n1 | cut -d= -f2 | cut -c1-8; } || true )
           fi
           HAS_K=0
           ls stage-k/*/*.apk >/dev/null 2>&1 && HAS_K=1
