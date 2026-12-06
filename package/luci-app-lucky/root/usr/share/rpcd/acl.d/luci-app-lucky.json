@@ -5,7 +5,7 @@
             "uci": [ "lucky" ],
             "file": {
                 "/etc/init.d/lucky": [ "exec" ],
-                "/usr/bin/lucky": [ "exec" ],
+                "/usr/bin/lucky": [ "exec", "stat" ],
                 "/bin/pidof": [ "exec" ],
                 "/bin/ps": [ "exec" ],
                 "/bin/ash": [ "exec" ]
