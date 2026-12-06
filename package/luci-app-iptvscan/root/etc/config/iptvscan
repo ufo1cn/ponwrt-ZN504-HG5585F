@@ -50,8 +50,9 @@ config iptvscan 'main'
 	option stb_grace '60'
 
 	# 4K 单播取流（A 模式）续期：token 与借用身份各算一条，两条都在到期前重取
-	# 实测：token 至少能撑 26 分钟；借来的身份约 30 分钟掉一次（DHCP 租约 1800 秒）
+	# 实测：token 至少能撑 26 分钟（真实上限未测出），借来的身份约 30 分钟掉一次（DHCP 租约 1800 秒）
+	# 所以 token 按 12 小时算，只在身份掉的时候顺带重取；身份按 30 分钟跟租约走
 	option token_renew '1'
-	option token_ttl '30'
+	option token_ttl '720'
 	option ident_renew '1'
 	option ident_ttl '30'

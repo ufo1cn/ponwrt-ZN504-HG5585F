@@ -90,7 +90,7 @@ return view.extend({
 
 		/* token 时间戳：后端每次换到新地址会写 /etc/iptvscan-token（epoch 秒） */
 		var tokTs = parseInt((data[7] || '').trim(), 10) || 0;
-		var tokTtl = parseInt(uci.get('iptvscan', 'main', 'token_ttl'), 10) || 30;
+		var tokTtl = parseInt(uci.get('iptvscan', 'main', 'token_ttl'), 10) || 720;
 		var tokAgeMin = tokTs ? Math.max(0, Math.floor((Date.now() / 1000 - tokTs) / 60)) : -1;
 		var idTs = parseInt((data[8] || '').trim(), 10) || 0;
 		var idTtl = parseInt(uci.get('iptvscan', 'main', 'ident_ttl'), 10) || 30;
@@ -369,7 +369,7 @@ return view.extend({
 				'<b>' + _('只有单播频道（如 401 广东4K）走这条路，组播频道不看这两个开关。') + '</b><br>' +
 				_('① token：RTSP 地址里的 it= 是签名，过期后服务器直接回 403，学到的地址作废；') +
 				_('② 身份：路由器借的是机顶盒的 MAC 和地址，DHCP 租约/会话到期或 OLT 重新认回机顶盒，地址就没了。') +
-				'<br>' + _('两边都到期前重取。实测 token 至少能撑 26 分钟，身份大约 30 分钟掉一次，所以默认都按 30 分钟算；填小一点更稳，代价是更频繁地碰门户和重新接管。') +
+				'<br>' + _('两边都到期前重取。实测 token 至少能撑 26 分钟（真实上限没测出来，按 12 小时算），身份大约 30 分钟掉一次（DHCP 租约 1800 秒），所以 token 默认 720 分钟、身份默认 30 分钟；填小一点更稳，代价是更频繁地碰门户和重新接管。') +
 				'</div>';
 		};
 

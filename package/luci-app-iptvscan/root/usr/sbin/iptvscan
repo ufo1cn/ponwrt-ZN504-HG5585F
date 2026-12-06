@@ -48,7 +48,7 @@ dur()      { gdef duration 1800; }
 m3u()      { gdef m3u_path /www/iptv-scan.m3u; }
 db()       { gdef db_path /etc/iptvscan-groups.db; }
 tk_renew() { gdef token_renew 1; }
-tk_ttl()   { gdef token_ttl 30; }
+tk_ttl()   { gdef token_ttl 720; }
 id_renew() { gdef ident_renew 1; }
 id_ttl()   { gdef ident_ttl 30; }
 
