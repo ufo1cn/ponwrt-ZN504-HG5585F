@@ -694,7 +694,9 @@ jobs:
             H8=$( { grep -h '^kernel_config_hash=' in/*/build-info.txt 2>/dev/null | head -n1 | cut -d= -f2 | cut -c1-8; } || true )
           fi
           HAS_K=0
-          ls stage-k/*/*.apk >/dev/null 2>&1 && HAS_K=1
+          # 不能写 ls stage-k/*/*.apk：本步骤开了 nullglob，没匹配时通配符整个消失，
+          # ls 变成「列当前目录」照样返回 0，HAS_K 会被误判成 1（然后就以「算不出内核指纹」报错）。
+          if [ -n "$(find stage-k -type f -name '*.apk' -print -quit 2>/dev/null)" ]; then HAS_K=1; fi
           if [ "$HAS_K" = "1" ] && [ -z "$H8" ]; then
             echo "::error::内核层有包，但既没有 kernel apk 也没有 build-info.txt，算不出内核指纹"
             exit 1
