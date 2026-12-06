@@ -1,0 +1,9 @@
+#!/bin/sh
+# 刷固件时保留单播地址库和网段记录：这些是「用机顶盒换来的」数据，
+# 丢了就得再把机顶盒接回来重新学一遍。
+F=/etc/sysupgrade.conf
+touch "$F" 2>/dev/null
+for p in /etc/iptvscan-unicast /etc/iptvscan-net /etc/iptvscan-names.db /etc/iptvscan-groups.db; do
+	grep -qxF "$p" "$F" 2>/dev/null || echo "$p" >> "$F"
+done
+exit 0

@@ -58,3 +58,8 @@ config iptvscan 'main'
 	option token_ttl '0'
 	option ident_renew '1'
 	option ident_ttl '30'
+
+	# 常驻续租：机顶盒离线时让 udhcpc 以前台方式挂在 br-iptv 上，T1 自动续租，
+	# 租约不再 1800 秒到期就掉。机顶盒链路一回来立刻退出（guard 让路优先）。
+	# 手工点「让路」会暂停它，直到下次手动接管。
+	option hold_auto '1'

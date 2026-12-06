@@ -772,8 +772,15 @@ ip_held() {	# br-iptv 上是否还挂着非链路本地的地址（=占着机顶
 	return 1
 }
 
-do_release() {
+# 停掉我们挂在 br-iptv 上的 udhcpc（设备上没有 pkill，只能用 pgrep + kill）
+kill_udhcpc() {
+	for p in $(pgrep -f "udhcpc -i br-iptv" 2>/dev/null); do kill "$p" 2>/dev/null; done
+}
+
+do_release() {	# $1=auto 表示是 guard 让路（不写暂停标记）；手工释放会暂停常驻续租
 	save_net	# 删之前先把网段记下来，mirror 模式要用
+	# 手工让路先立暂停标记，再杀 udhcpc；顺序反了 hold-bg 可能在这中间又把身份抢回来
+	[ "${1:-}" = "auto" ] || touch /tmp/iptvscan-hold.off 2>/dev/null
 	for a in $(ip -4 -o addr show dev br-iptv 2>/dev/null | awk '{print $4}'); do
 		case "$a" in 169.254.*) ;; *) ip addr del "$a" dev br-iptv 2>/dev/null ;; esac
 	done
@@ -781,7 +788,7 @@ do_release() {
 	# 183.59.0.0/16 via 10.103.193.1 —— 因为网关是 10.x，被当成了本地网段保留下来。
 	ip route 2>/dev/null | grep " dev br-iptv" | grep " via " \
 		| while read -r r; do ip route del $r 2>/dev/null; done
-	pkill udhcpc 2>/dev/null
+	kill_udhcpc
 	om=$(cat "$ORIG_MAC" 2>/dev/null)
 	if [ -n "$om" ]; then
 		ip link set dev br-iptv address "$om" 2>/dev/null
@@ -798,21 +805,32 @@ do_release() {
 	echo "released"
 }
 
-do_takeover() {	# 手动接管机顶盒身份（guard 之外的人工决定）
-	m=$(stb_mac)
-	[ -n "${m:-}" ] || { echo "result=fail 没配 stb_mac，不知道该冒充谁"; return 1; }
-	[ -f "$ORIG_MAC" ] || cat /sys/class/net/br-iptv/address > "$ORIG_MAC" 2>/dev/null
-	pkill -f "udhcpc -i br-iptv" 2>/dev/null
-	# 自己带一个 udhcpc 回调脚本，不依赖设备上有没有 /root/udhcp.sh
+udhcp_script() {	# 写一份 udhcpc 回调：只加地址、只加 183.59/16 的 PON 路由，绝不碰默认路由
 	cat > /tmp/iptvscan-udhcp.sh <<'EOS'
 #!/bin/sh
 case "$1" in
 	bound|renew)
-		ip addr add "$ip/$mask" dev "$interface" 2>/dev/null
-		echo "$ip $router" > /tmp/iptvscan-lease ;;
+		ip addr replace "$ip/$mask" dev "$interface" 2>/dev/null
+		[ -n "${router:-}" ] && ip route replace 183.59.0.0/16 via "$router" dev "$interface" 2>/dev/null
+		echo "$ip $router" > /tmp/iptvscan-lease
+		/usr/sbin/iptvscan ident touch >/dev/null 2>&1
+		;;
+	deconfig)
+		ip addr del "$ip/$mask" dev "$interface" 2>/dev/null
+		rm -f /tmp/iptvscan-lease
+		;;
 esac
 EOS
 	chmod +x /tmp/iptvscan-udhcp.sh 2>/dev/null
+}
+
+do_takeover() {	# 手动接管机顶盒身份（guard 之外的人工决定）
+	m=$(stb_mac)
+	[ -n "${m:-}" ] || { echo "result=fail 没配 stb_mac，不知道该冒充谁"; return 1; }
+	[ -f "$ORIG_MAC" ] || cat /sys/class/net/br-iptv/address > "$ORIG_MAC" 2>/dev/null
+	rm -f /tmp/iptvscan-hold.off 2>/dev/null
+	kill_udhcpc
+	udhcp_script
 	rm -f /tmp/iptvscan-lease
 	ip link set dev br-iptv address "$m" 2>/dev/null
 	sleep 1
@@ -911,7 +929,7 @@ do_guard_bg() {
 		c=$(cat "/sys/class/net/$(stb_port)/carrier" 2>/dev/null)
 		[ -n "${c:-}" ] || c=0
 		if [ "$edge" = "0" ] && [ "$c" = "1" ] && ip_held; then
-			do_release >/dev/null 2>&1
+			do_release auto >/dev/null 2>&1
 			save_net
 			write_status idle "机顶盒上电，已让路" 0
 			out="action=yielded 端口链路回来了（机顶盒上电），已提前让路"
@@ -933,6 +951,51 @@ do_guard_bg() {
 		fi
 		sleep 2
 	done
+}
+
+# ---- 常驻续租：机顶盒不在线时，让 udhcpc 一直挂着，把 IPTV 地址的租约无限续下去 ----
+# takeover 是「一次性」的 -q 拿完就退，1800 秒租约到期地址就掉了、单播断，得人工再点一次。
+# 这里改成前台跑（-f，T1 自动续租），进程掉了就重起；机顶盒 link 一回来立刻退出并让路。
+hold_auto() { gdef hold_auto 1; }
+
+do_hold_bg() {
+	udhcp_script
+	while :; do
+		# 手工点过「让路」就暂停，直到下次手动接管
+		if [ -f /tmp/iptvscan-hold.off ]; then sleep 10; continue; fi
+		# 机顶盒只要链路在，就绝不占它的身份
+		c=$(cat "/sys/class/net/$(stb_port)/carrier" 2>/dev/null)
+		[ -n "${c:-}" ] || c=0
+		if [ "$c" = "1" ]; then
+			kill_udhcpc
+			sleep 5; continue
+		fi
+		if ! pgrep -f "udhcpc -i br-iptv" >/dev/null 2>&1; then
+			m=$(stb_mac); want=$(token_ip)
+			[ -n "${m:-}" ] || { sleep 10; continue; }
+			[ -f "$ORIG_MAC" ] || cat /sys/class/net/br-iptv/address > "$ORIG_MAC" 2>/dev/null
+			ip link set dev br-iptv address "$m" 2>/dev/null
+			# -f 前台常驻、T1 自动续租；服务器的地址按 MAC 给，点名失败也不用管
+			if [ -n "${want:-}" ]; then
+				udhcpc -i br-iptv -r "$want" -f -t 3 -T 3 -s /tmp/iptvscan-udhcp.sh \
+					> /tmp/iptvscan-hold.log 2>&1 &
+			else
+				udhcpc -i br-iptv -f -t 3 -T 3 -s /tmp/iptvscan-udhcp.sh \
+					> /tmp/iptvscan-hold.log 2>&1 &
+			fi
+			logger -t iptvscan "hold: 起 udhcpc 常驻续租（点名 ${want:-自动}）"
+			sleep 8
+		fi
+		sleep 10
+	done
+}
+
+do_holdstat() {
+	echo "hold_auto=$(hold_auto)"
+	pgrep -f "udhcpc -i br-iptv" >/dev/null 2>&1 && echo "udhcpc=running" || echo "udhcpc=stopped"
+	echo "ip=$(ip -4 -o addr show dev br-iptv 2>/dev/null | awk '$4 !~ /^169\.254\./ {print $4; exit}')"
+	echo "lease=$(cat /tmp/iptvscan-lease 2>/dev/null)"
+	tail -n 3 /tmp/iptvscan-hold.log 2>/dev/null
 }
 
 # ---- 单播取流模式：feed=off|standalone|mirror ----
@@ -1141,13 +1204,15 @@ do_token() { do_timer token "${1:-stat}"; }
 TW_STAMP=/etc/iptvscan-tokenwatch.ts
 TW_LOG=/root/iptvscan-tokenwatch.log
 
-tw_check() {
+tw_check() {	# $1=force：手动触发时忽略 6 小时间隔
 	[ -s "$(uni_db)" ] || return 0
 	ip_held || return 0
 	now=$(date +%s)
 	last=$(cat "$TW_STAMP" 2>/dev/null)
 	case "$last" in ''|*[!0-9]*) last=0 ;; esac
-	[ $((now - last)) -lt 21600 ] && return 0
+	if [ "${1:-}" != "force" ]; then
+		[ $((now - last)) -lt 21600 ] && return 0
+	fi
 	echo "$now" > "$TW_STAMP" 2>/dev/null
 	p=$(tail -n 1 "$(uni_db)")
 	r=$(do_fetch "$p" 2>/dev/null)
@@ -1192,13 +1257,15 @@ case "${1:-status}" in
 	sweepcount) do_sweep_count ;;
 	tokstat) do_tokstat ;;
 	tokwatch) do_tokwatch ;;
-	tokcheck) tw_check ;;
+	tokcheck) tw_check force; tail -n 1 "$TW_LOG" 2>/dev/null | sed 's/ path=[^ ]*//' ;;
 	token)   do_token "${2:-}" ;;
 	ident)   do_timer ident "${2:-}" ;;
 	identstat) do_idstat ;;
 	stbstat) do_stbstat ;;
 	guard)   do_guard ;;
 	guard-bg) do_guard_bg ;;
+	hold-bg) do_hold_bg ;;
+	holdstat) do_holdstat ;;
 	release) do_release ;;
 	takeover) do_takeover ;;
 	tokenip)  do_tokenip ;;
