@@ -90,7 +90,7 @@ return view.extend({
 
 		/* token 时间戳：后端每次换到新地址会写 /etc/iptvscan-token（epoch 秒） */
 		var tokTs = parseInt((data[7] || '').trim(), 10) || 0;
-		var tokTtl = parseInt(uci.get('iptvscan', 'main', 'token_ttl'), 10) || 720;
+		var tokTtl = parseInt(uci.get('iptvscan', 'main', 'token_ttl'), 10) || 0;
 		var tokAgeMin = tokTs ? Math.max(0, Math.floor((Date.now() / 1000 - tokTs) / 60)) : -1;
 		var idTs = parseInt((data[8] || '').trim(), 10) || 0;
 		var idTtl = parseInt(uci.get('iptvscan', 'main', 'ident_ttl'), 10) || 30;
@@ -348,6 +348,11 @@ return view.extend({
 		stk.anonymous = true;
 
 		function ttlRow(ageMin, ttl, noneMsg) {
+			if (ttl <= 0)
+				return '<span style="color:#3c9d3c;font-weight:bold">' + _('不过期') + '</span>' +
+					'<span class="cbi-value-description"> &nbsp;%s</span>'
+						.format(ageMin < 0 ? noneMsg : _('最近一次记录：%s 分钟前').format(ageMin));
+
 			if (ageMin < 0)
 				return '<span class="cbi-value-description">' + noneMsg + '</span>';
 
@@ -367,20 +372,20 @@ return view.extend({
 			return '<div style="border-left:3px solid #f0a020;background:rgba(240,160,32,.10);' +
 				'padding:.6em .9em;line-height:1.8">' +
 				'<b>' + _('只有单播频道（如 401 广东4K）走这条路，组播频道不看这两个开关。') + '</b><br>' +
-				_('① token：RTSP 地址里的 it= 是签名，过期后服务器直接回 403，学到的地址作废；') +
-				_('② 身份：路由器借的是机顶盒的 MAC 和地址，DHCP 租约/会话到期或 OLT 重新认回机顶盒，地址就没了。') +
-				'<br>' + _('两边都到期前重取。实测 token 至少能撑 26 分钟（真实上限没测出来，按 12 小时算），身份大约 30 分钟掉一次（DHCP 租约 1800 秒），所以 token 默认 720 分钟、身份默认 30 分钟；填小一点更稳，代价是更频繁地碰门户和重新接管。') +
+				_('① token：2026-12-07 实测，URL 里的 it 参数、accountinfo 的时间戳、accountinfo 里记的源 IP，服务端一个都不校验——昨天学的 URL 隔 3 小时、换 IP、改时间戳、删 it 全部仍然 200。所以 token 实际上不会过期，默认按「不过期」处理。') +
+				'<br>' + _('② 身份：路由器借的是机顶盒的 MAC 和地址。这一条真的会掉：DHCP 租约 1800 秒，或者机顶盒上线触发让路。单播断流基本都是这一条没了，不是 token 失效。') +
+				'<br>' + _('所以：token 计时只当记录用，身份按 30 分钟跟租约走；看到 503 先查有没有 IP 和路由。') +
 				'</div>';
 		};
 
-		o = stk.option(form.Flag, 'token_renew', _('token 到期自动重取'),
-			_('到期前重新走一遍门户拿新的 RTSP 地址。关掉后不做任何重试，token 失效就不再拉单播。'));
+		o = stk.option(form.Flag, 'token_renew', _('记录 token 获取时间'),
+			_('只是把「最近一次学到地址的时间」记下来，用于观察。实测 token 不会过期，所以这里不再触发任何重取动作。'));
 		o.default = '1';
 
-		o = stk.option(form.Value, 'token_ttl', _('token 按多少分钟算过期'),
-			_('默认 30。填小一点会更早重取。'));
-		o.datatype = 'range(1,1440)';
-		o.default = '30';
+		o = stk.option(form.Value, 'token_ttl', _('token 按多少分钟算过期（0 = 不过期）'),
+			_('默认 0。实测服务端不校验 it、时间戳和源 IP，所以不需要计时；留 0 只显示「不过期」。'));
+		o.datatype = 'range(0,1440)';
+		o.default = '0';
 		o.depends('token_renew', '1');
 
 		o = stk.option(form.DummyValue, '_tokstat', _('token 状态'));

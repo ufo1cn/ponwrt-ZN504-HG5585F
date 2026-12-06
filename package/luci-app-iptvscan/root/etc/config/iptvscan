@@ -49,10 +49,12 @@ config iptvscan 'main'
 	option stb_mac ''
 	option stb_grace '60'
 
-	# 4K 单播取流（A 模式）续期：token 与借用身份各算一条，两条都在到期前重取
-	# 实测：token 至少能撑 26 分钟（真实上限未测出），借来的身份约 30 分钟掉一次（DHCP 租约 1800 秒）
-	# 所以 token 按 12 小时算，只在身份掉的时候顺带重取；身份按 30 分钟跟租约走
+	# 单播取流的续期：token 与借用身份各算一条计时
+	# 2026-12-07 实测纠正：单播 URL 里的 it、accountinfo 时间戳、accountinfo 里的源 IP
+	# 服务端一个都不校验 —— 昨天学的 URL 隔 3 小时、换 IP、改时间戳、删 it 全部仍 200。
+	# 之前那次 503 是「让路后没有 IP/路由」，不是 token 过期。
+	# 所以 token 默认不过期（0），只需要在身份掉的时候重新接管；身份按 DHCP 租约 30 分钟走。
 	option token_renew '1'
-	option token_ttl '720'
+	option token_ttl '0'
 	option ident_renew '1'
 	option ident_ttl '30'

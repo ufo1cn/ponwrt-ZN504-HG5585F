@@ -48,7 +48,7 @@ dur()      { gdef duration 1800; }
 m3u()      { gdef m3u_path /www/iptv-scan.m3u; }
 db()       { gdef db_path /etc/iptvscan-groups.db; }
 tk_renew() { gdef token_renew 1; }
-tk_ttl()   { gdef token_ttl 720; }
+tk_ttl()   { gdef token_ttl 0; }	# 0 = 不过期（实测：accountinfo 不校验时间戳，见 2026-12-07 实测）
 id_renew() { gdef ident_renew 1; }
 id_ttl()   { gdef ident_ttl 30; }
 
@@ -816,8 +816,9 @@ EOS
 	rm -f /tmp/iptvscan-lease
 	ip link set dev br-iptv address "$m" 2>/dev/null
 	sleep 1
-	# 机顶盒是拿着 Requested-IP 去点名要地址的；token 的 accountinfo 里记着那个 IP。
-	# 用 -r 点名要同一个，才不会出现「地址漂到别的网段、token 立刻作废」。
+	# 机顶盒是拿着 Requested-IP 去点名要地址的；点名要和「最新那条 URL」里同一个网段，
+	# 否则服务器对不上号会直接不发（实测：点名旧网段 10.103.193.169 → no lease）。
+	# 注意：地址对不上不影响 token 本身——实测服务器既不校验源 IP，也不校验 accountinfo 里的 IP。
 	want=$(token_ip)
 	if [ -n "${want:-}" ]; then
 		echo "token_ip=$want 点名要这个地址"
@@ -827,8 +828,9 @@ EOS
 		udhcpc -i br-iptv -q -n -t 10 -T 3 -f -s /tmp/iptvscan-udhcp.sh > /tmp/iptvscan-dhcp.log 2>&1
 	fi
 	if [ ! -s /tmp/iptvscan-lease ]; then
-		# 点名要不到就再撞一次，至少把身份占上
-		[ -n "${want:-}" ] && udhcpc -i br-iptv -q -n -t 10 -T 3 -f -s /tmp/iptvscan-udhcp.sh > /tmp/iptvscan-dhcp.log 2>&1
+		# 点名要不到就再撞一次（不带 -r，纯 DISCOVER，服务器按 MAC 分地址）
+		[ -n "${want:-}" ] && echo "点名失败，改走纯 DISCOVER" && \
+			udhcpc -i br-iptv -q -n -t 10 -T 3 -f -s /tmp/iptvscan-udhcp.sh > /tmp/iptvscan-dhcp.log 2>&1
 	fi
 	if [ ! -s /tmp/iptvscan-lease ]; then
 		echo "result=fail 没拿到 IPTV 地址（机顶盒身份可能没释放，或接入侧还没认这个 MAC）"
@@ -841,7 +843,7 @@ EOS
 	id_stamp; save_net
 	if [ -n "${want:-}" ] && [ "$a" != "$want" ]; then
 		echo "result=ok addr=$a gw=$gw mac=$m token_ip=$want drift=1"
-		echo "warning=地址和 token 里的不一致（实测源 IP 不校验，token 多半仍可用；若 503 再重新学）"
+		echo "note=地址和 URL 里记的不一致；实测不影响取流（源 IP 和 accountinfo 里的 IP 都不校验）"
 	else
 		echo "result=ok addr=$a gw=$gw mac=$m token_ip=${want:-} drift=0"
 	fi
@@ -902,7 +904,7 @@ do_guard() {
 }
 
 do_guard_bg() {
-	prev=""; edge=""; i=0
+	prev=""; edge=""; i=0; j=0
 	while :; do
 		# 2 秒一拍的轻量检查：只看端口链路。机顶盒断电时 carrier=0，一上电 1~2 秒就变 1，
 		# 这个边沿比 DHCP 请求早十几秒，抢在它要地址之前让路，它开机就不会撞车。
@@ -923,6 +925,12 @@ do_guard_bg() {
 			out=$(do_guard 2>/dev/null)
 			[ "$out" != "$prev" ] && { logger -t iptvscan "guard: $out"; prev=$out; }
 		fi
+		# 单播 URL 长效观察：约 5 分钟检查一次，到点就丢到后台跑（取一次流要十几秒，不能卡住 guard）
+		j=$((j + 1))
+		if [ "$j" -ge 150 ]; then
+			j=0
+			( tw_check ) >/dev/null 2>&1 &
+		fi
 		sleep 2
 	done
 }
@@ -938,9 +946,21 @@ lan_ip()     { v=$(uci -q get network.lan.ipaddr 2>/dev/null); [ -n "${v:-}" ] |
 uni_db()     { gdef unicast_db /etc/iptvscan-unicast; }
 NET_FILE=/etc/iptvscan-net
 
-token_ip() {	# token 的 accountinfo 里记着当时那个 IP，接管时要点名要同一个
-	grep -aoE '10\.[0-9]+\.[0-9]+\.[0-9]+' "$(uni_db)" 2>/dev/null \
-		| sort | uniq -c | sort -rn | awk 'NR == 1 { print $2 }'
+token_ip() {	# 接管时点名要哪个地址：取「签名时间最新」那条 URL 里记的 IP
+	# 以前取全库出现次数最多的，结果库里有旧 URL 时会去点名一个已经不在的网段，
+	# 服务器直接不理（实测 2026-12-07 02:0x：点名 10.103.193.169 → no lease；
+	# 改点名最新 URL 里的 10.97.32.5 → lease obtained）。库最多 30 行，逐行比时间戳即可。
+	u=$(uni_db); [ -s "$u" ] || return 0
+	best=""; bestts=0
+	while read -r p; do
+		[ -n "$p" ] || continue
+		ip=$(echo "$p" | grep -aoE '10\.[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
+		[ -n "${ip:-}" ] || continue
+		ts=$(echo "$p" | grep -aoE '20[0-9]{12}' | head -n 1)
+		case "$ts" in ''|*[!0-9]*) ts=0 ;; esac
+		if [ "$ts" -gt "$bestts" ] 2>/dev/null; then bestts=$ts; best=$ip; fi
+	done < "$u"
+	[ -n "${best:-}" ] && echo "$best"
 }
 
 do_tokenip() {
@@ -1007,7 +1027,7 @@ do_fetch() {	# $1=host/path（可省，默认库里第一条）
 	rp=$(rtp_http_port)
 	r=$(curl -m 12 -s -o /dev/null -w "%{http_code} %{size_download}" "http://127.0.0.1:$rp/rtsp/$p" 2>/dev/null)
 	code=${r%% *}; size=${r##* }
-	case "$code" in 200) verdict="通，有流" ;; 503) verdict="服务器拒绝（503，token 或身份不对）" ;;
+	case "$code" in 200) verdict="通，有流" ;; 503) verdict="服务器拒绝（503；实测基本都是没身份/没出口，不是 token 过期）" ;;
 		000) verdict="连不上（没有可用出口地址）" ;; *) verdict="异常 $code" ;; esac
 	echo "path=$p code=$code size=${size:-0} verdict=$verdict"
 }
@@ -1064,15 +1084,26 @@ do_feedstat() {
 tk_stamp() { date +%s > "$TOKEN_STAMP" 2>/dev/null; }
 id_stamp() { date +%s > "$IDENT_STAMP" 2>/dev/null; }
 
-ttl_stat() {	# $1=renew(0/1)  $2=ttl(分钟)  $3=时间戳文件
+ttl_stat() {	# $1=renew(0/1)  $2=ttl(分钟，0=不过期)  $3=时间戳文件
 	rn=$1; ttl=$2; f=$3; now=$(date +%s)
 	case "$rn" in 0|1) ;; *) rn=1 ;; esac
-	case "$ttl" in ''|*[!0-9]*) ttl=30 ;; esac
-	[ "$ttl" -lt 1 ] && ttl=1
+	case "$ttl" in ''|*[!0-9]*) ttl=0 ;; esac
 	ts=$(cat "$f" 2>/dev/null)
 	case "$ts" in ''|*[!0-9]*) ts=0 ;; esac
-	if [ "$ts" -gt 0 ]; then age=$(( (now - ts) / 60 )); rem=$(( ttl - age ))
-	else age=-1; rem=-1; fi
+	if [ "$ts" -gt 0 ]; then age=$(( (now - ts) / 60 ))
+	else age=-1; fi
+	if [ "$ttl" -le 0 ]; then
+		# 不过期；老 age 的语义保留
+		echo "renew=$rn"
+		echo "ttl=0"
+		echo "ts=$ts"
+		echo "age=$age"
+		echo "remain=-"
+		echo "due=0"
+		return 0
+	fi
+	if [ "$ts" -gt 0 ]; then rem=$(( ttl - age ))
+	else rem=-1; fi
 	due=0
 	[ "$rn" = "1" ] && [ "$age" -ge 0 ] && [ "$age" -ge "$ttl" ] && due=1
 	echo "renew=$rn"
@@ -1103,8 +1134,36 @@ do_timer() {	# $1=token|ident  $2=stat|touch|clear
 
 do_token() { do_timer token "${1:-stat}"; }
 
+# ---- 长效观察：库里的单播 URL 到底会不会过期 ----
+# 2026-12-07 实测：昨天 23:11 学到的 URL，隔了 3 小时 + 换了 IP 仍然 200，
+# 改成任意时间戳、删掉 it 参数也照样 200 —— 说明服务端不校验这些。
+# 为了确认「永不失效」而不是「正好还没到点」，持有身份时每 6 小时自动验一次。
+TW_STAMP=/etc/iptvscan-tokenwatch.ts
+TW_LOG=/root/iptvscan-tokenwatch.log
+
+tw_check() {
+	[ -s "$(uni_db)" ] || return 0
+	ip_held || return 0
+	now=$(date +%s)
+	last=$(cat "$TW_STAMP" 2>/dev/null)
+	case "$last" in ''|*[!0-9]*) last=0 ;; esac
+	[ $((now - last)) -lt 21600 ] && return 0
+	echo "$now" > "$TW_STAMP" 2>/dev/null
+	p=$(tail -n 1 "$(uni_db)")
+	r=$(do_fetch "$p" 2>/dev/null)
+	echo "$(date '+%Y-%m-%d %H:%M:%S') $r" >> "$TW_LOG" 2>/dev/null
+}
+
+do_tokwatch() {
+	echo "log=$TW_LOG"
+	[ -s "$TW_LOG" ] || { echo "result=none 还没有记录（要持有身份满 6 小时才写第一条）"; return 0; }
+	echo "lines=$(wc -l < "$TW_LOG")"
+	tail -n 20 "$TW_LOG"
+}
+
 do_daemon() {
 	while :; do
+		tw_check
 		iv=$(get interval); [ -n "${iv:-}" ] || iv=0
 		en=$(get enabled); [ -n "${en:-}" ] || en=0
 		if [ "$en" = "1" ] && [ "$iv" -gt 0 ] 2>/dev/null; then do_scan; sf=$((iv * 60))
@@ -1132,6 +1191,8 @@ case "${1:-status}" in
 	m3usum)  do_m3usum ;;
 	sweepcount) do_sweep_count ;;
 	tokstat) do_tokstat ;;
+	tokwatch) do_tokwatch ;;
+	tokcheck) tw_check ;;
 	token)   do_token "${2:-}" ;;
 	ident)   do_timer ident "${2:-}" ;;
 	identstat) do_idstat ;;
