@@ -1,0 +1,15 @@
+{
+	"luci-app-oaf-offload": {
+		"description": "Inspect and hand over flow/hardware offloading for OpenAppFilter",
+		"read": {
+			"ubus": {
+				"luci.oaf_offload": [ "status" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"luci.oaf_offload": [ "set_auto", "apply" ]
+			}
+		}
+	}
+}

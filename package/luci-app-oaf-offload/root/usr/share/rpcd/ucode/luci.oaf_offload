@@ -1,0 +1,125 @@
+#!/usr/bin/ucode
+// luci-app-oaf-offload: rpcd backend for the OAF offload handover page.
+// SPDX-License-Identifier: Apache-2.0
+//
+// ubus object luci.oaf_offload, loaded by rpcd-mod-ucode:
+//
+//   status   the current state, read only: whether open-app-filter and its
+//            /usr/bin/oaf-offload helper are there, whether oafd runs,
+//            whether the original offload settings were saved, the three
+//            firewall defaults the page shows, and the two appfilter
+//            switches that decide what the service does on start and stop.
+//            Read group luci-app-oaf-offload.
+//   apply    { action }: run the helper, 'on' to turn flow/hardware
+//            offloading off and save what was set, 'restore' to put it back.
+//            Nothing is written here: the helper owns /etc/oaf-offload.state
+//            and the firewall config, and the service's own init script
+//            calls it with the same arguments on start and stop. Write group
+//            luci-app-oaf-offload.
+//
+// The automatic handover is NOT decided here: /etc/init.d/appfilter reads
+// auto_disable_offload and auto_restore_offload from /etc/config/appfilter
+// and calls the helper itself. This page only edits those switches, so it
+// stays consistent with what a plain service restart does.
+
+'use strict';
+
+import { cursor } from 'uci';
+import { access, popen } from 'fs';
+
+const OFFLOAD = '/usr/bin/oaf-offload';
+const STATE = '/etc/oaf-offload.state';
+const CONFIG = 'appfilter';
+
+function fw(option) {
+	return cursor().get('firewall', '@defaults[0]', option) ?? '0';
+}
+
+function oafd_running() {
+	const p = popen('pidof oafd 2>/dev/null');
+
+	if (!p)
+		return false;
+
+	const out = trim(p.read('all') ?? '');
+	p.close();
+
+	return length(out) > 0;
+}
+
+function status() {
+	const c = cursor();
+
+	c.load(CONFIG);
+
+	return {
+		installed: access(OFFLOAD),
+		running: oafd_running(),
+		saved: access(STATE),
+		flow_offloading: fw('flow_offloading'),
+		flow_offloading_hw: fw('flow_offloading_hw'),
+		fullcone: fw('fullcone'),
+		auto_disable: c.get(CONFIG, 'global', 'auto_disable_offload') ?? '1',
+		auto_restore: c.get(CONFIG, 'global', 'auto_restore_offload') ?? '0'
+	};
+}
+
+function set_auto(args) {
+	const on = (v) => (v == '1' || v == 1 || v === true);
+	const c = cursor();
+
+	if (!c.load(CONFIG))
+		return { ok: false, error: 'no-config' };
+
+	c.set(CONFIG, 'global', 'auto_disable_offload', on(args?.disable) ? '1' : '0');
+	c.set(CONFIG, 'global', 'auto_restore_offload', on(args?.restore) ? '1' : '0');
+
+	if (!c.commit(CONFIG)) {
+		c.revert(CONFIG);
+		return { ok: false, error: 'commit-failed' };
+	}
+
+	return {
+		ok: true,
+		disable: on(args?.disable) ? '1' : '0',
+		restore: on(args?.restore) ? '1' : '0'
+	};
+}
+
+function apply(args) {
+	const action = args?.action;
+
+	if (action != 'on' && action != 'restore')
+		return { ok: false, error: 'invalid-action' };
+
+	if (!access(OFFLOAD))
+		return { ok: false, error: 'not-installed' };
+
+	const code = system(`${OFFLOAD} ${action} >/dev/null 2>&1`);
+
+	return { ok: code == 0, code, saved: access(STATE) };
+}
+
+const methods = {
+	status: {
+		call: function() {
+			return status();
+		}
+	},
+
+	set_auto: {
+		args: { disable: 'disable', restore: 'restore' },
+		call: function(request) {
+			return set_auto(request.args);
+		}
+	},
+
+	apply: {
+		args: { action: 'action' },
+		call: function(request) {
+			return apply(request.args);
+		}
+	}
+};
+
+return { 'luci.oaf_offload': methods };

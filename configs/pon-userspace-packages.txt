@@ -5,6 +5,8 @@
 
 # ---- 自有用户态应用 ----
 package/luci-app-iptvscan|luci-app-iptvscan|required
+# OAF 硬件卸载开关页（纯 JS + ucode，替代原 appfilter 的 Lua 补丁）
+package/luci-app-oaf-offload|luci-app-oaf-offload|required
 # luci-app-ponwrt-update 由固件内置（release.config =y），不再重复出 apk
 package/pon-userspace/camlive|camlive|required
 package/pon-userspace/go2rtc|go2rtc|required

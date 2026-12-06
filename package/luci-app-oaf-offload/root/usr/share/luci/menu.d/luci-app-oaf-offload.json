@@ -1,0 +1,13 @@
+{
+	"admin/network/oaf-offload": {
+		"title": "OAF 硬件卸载",
+		"order": 62,
+		"action": {
+			"type": "view",
+			"path": "oaf_offload/overview"
+		},
+		"depends": {
+			"acl": [ "luci-app-oaf-offload" ]
+		}
+	}
+}
