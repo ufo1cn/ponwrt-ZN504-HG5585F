@@ -50,6 +50,7 @@ return view.extend({
 		st = st || {};
 
 		var missing = (st.installed !== true);
+		var noConfig = (st.config !== true);
 
 		function badge(text, color) {
 			return E('span', { 'style': 'color:%s;font-weight:bold'.format(color) }, text);
@@ -75,18 +76,22 @@ return view.extend({
 				st.saved ? _('是，可一键恢复') : _('否（还没有关闭过卸载）'))
 		]);
 
-		var warn = missing
+		var warn = (missing || noConfig)
 			? E('div', { 'style': 'color:#d03030;margin:.2em 0 1em' },
-				_('没有找到 /usr/bin/oaf-offload，open-app-filter 可能未安装。开关仍可保存（服务起来后会生效），手动按钮不可用。'))
+				missing
+					? _('没有找到 /usr/bin/oaf-offload，open-app-filter 还没装。装好之后这里才会显示可编辑的开关和手动按钮；当前状态仍可正常查看。')
+					: _('没有找到 /etc/config/appfilter，开关暂时不能保存。open-app-filter 装好后会自动生成。'))
 			: '';
 
 		var cbDisable = E('input', {
 			'type': 'checkbox',
+			'disabled': (noConfig || missing) ? '' : null,
 			'checked': on(st.auto_disable) ? '' : null
 		});
 
 		var cbRestore = E('input', {
 			'type': 'checkbox',
+			'disabled': (noConfig || missing) ? '' : null,
 			'checked': on(st.auto_restore) ? '' : null
 		});
 
@@ -102,6 +107,7 @@ return view.extend({
 
 		var saveBtn = E('button', {
 			'class': 'cbi-button cbi-button-apply',
+			'disabled': (noConfig || missing) ? '' : null,
 			'click': ui.createHandlerFn(this, function() {
 				saveBtn.disabled = true;
 
