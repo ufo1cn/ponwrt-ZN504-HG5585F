@@ -84,10 +84,13 @@ return view.extend({
 		else if (st.state === 'failed')  { statusText = _('失败');   statusColor = '#d03030'; }
 		else                             { statusText = _('空闲');   statusColor = '#888'; }
 
-		var statusHtml = '<span style="color:%s;font-weight:bold">%s</span>'.format(statusColor, statusText);
+		var statusHtml = '<span class="iptvscan-state" style="color:%s;font-weight:bold">%s</span>'
+			.format(statusColor, statusText);
 
 		if (st.msg)
 			statusHtml += ' &nbsp;<span class="cbi-value-description">%s</span>'.format(esc(st.msg));
+
+		statusHtml += '<div class="iptvscan-live" style="margin-top:.35em;line-height:1.6"></div>';
 
 		var tableHtml = '<div style="max-height:22em;overflow:auto"><table class="cbi-section-table" style="width:100%">' +
 			'<tr><th>' + _('组播地址') + '</th><th>' + _('端口') + '</th><th>' + _('名称') + '</th></tr>';
@@ -109,7 +112,7 @@ return view.extend({
 		var s = m.section(form.NamedSection, 'main', 'iptvscan', _('线路与扫描设置'));
 		s.anonymous = true;
 
-		var o = s.option(form.Select, 'mode', _('线路模式'),
+		var o = s.option(form.ListValue, 'mode', _('线路模式'),
 			_('mvlan=只收 VLAN 组播（不碰账号密码，最省事）；pppoe=接管 45 号 VLAN 拨号（会占用机顶盒的会话）；raw=直接用指定网卡抓'));
 		o.default = 'auto';
 		o.value('auto', _('自动（先试 mvlan，失败退 pppoe）'));
@@ -280,29 +283,139 @@ return view.extend({
 			return runAndReport('use-creds', [ 'use-creds' ], _('已填入'));
 		};
 
+		var scanCnt = 0, scanTimer = null, scanCntTimer = null;
+
+		function setLive(html) {
+			var el = document.querySelector('.iptvscan-live');
+
+			if (el)
+				el.innerHTML = html;
+		}
+
+		function setStatusSpan(text, color) {
+			var el = document.querySelector('.iptvscan-state');
+
+			if (el) {
+				el.textContent = text;
+				el.style.color = color;
+			}
+		}
+
+		function setBtn(btn, disabled, text) {
+			if (!btn)
+				return;
+
+			btn.disabled = disabled;
+
+			if (text) {
+				if (btn.tagName === 'INPUT')
+					btn.value = text;
+				else
+					btn.textContent = text;
+			}
+		}
+
+		function stopScanTimers() {
+			window.clearInterval(scanTimer);
+			window.clearInterval(scanCntTimer);
+			scanTimer = null;
+			scanCntTimer = null;
+		}
+
+		function countGroups() {
+			return fs.exec('/usr/sbin/iptvscan', [ 'count' ]).then(function(res) {
+				scanCnt = parseInt(String((res && res.stdout) || '0').trim(), 10) || 0;
+			}).catch(function() {});
+		}
+
 		o = s2.option(form.Button, '_scan', _('立即扫描'));
 		o.inputtitle = _('开始抓包');
 		o.inputstyle = 'apply';
 		o.onclick = function(ev) {
 			ev.preventDefault();
-			ui.addNotification(null, E('p', {}, _('已在后台开始抓包，请现在用遥控器逐个换台；完成后本页自动刷新。')));
 
-			return fs.exec('/usr/sbin/iptvscan', [ 'scan-bg' ]).then(function() {
+			var btn = ev.currentTarget || ev.target;
+			var dur = parseInt(uci.get('iptvscan', 'main', 'duration') || '120', 10) || 120;
+			var t0 = Date.now();
+			var entered = false;
+
+			/* 点下去就地反馈：状态改成抓包中，按钮锁住，下面开始走秒 */
+			scanCnt = 0;
+			setStatusSpan(_('抓包中'), '#f0a020');
+			setLive('⏳ ' + _('正在启动抓包…'));
+			setBtn(btn, true, _('正在启动…'));
+
+			var paint = function() {
+				var el = Math.floor((Date.now() - t0) / 1000);
+				var left = Math.max(0, dur - el);
+
+				setLive('⏳ <b>' + _('抓包中') + '</b> ' + el + ' / ' + dur + ' ' + _('秒') +
+					'　·　' + _('已发现') + ' <b>' + scanCnt + '</b> ' + _('组') +
+					'<div style="color:#888;margin-top:.2em">' +
+					_('剩余') + ' ' + left + ' ' + _('秒') + '。' +
+					_('请用机顶盒遥控逐个换台，每个台停 2 秒以上；结束后本页自动刷新。') +
+					'</div>');
+
+				setBtn(btn, true, _('抓包中…') + ' ' + el + 's');
+			};
+
+			paint();
+			stopScanTimers();
+			scanTimer = window.setInterval(paint, 1000);
+			scanCntTimer = window.setInterval(countGroups, 5000);
+
+			return fs.exec('/usr/sbin/iptvscan', [ 'scan-bg' ]).then(function(res) {
+				var out = String((res && res.stdout) || '').trim();
+
+				if (out !== 'started') {
+					stopScanTimers();
+					setStatusSpan(_('未启动'), '#d03030');
+					setLive('<span style="color:#d03030">' + _('后端没有返回 started：') +
+						esc(out || _('无输出')) + '</span>');
+					setBtn(btn, false, _('开始抓包'));
+					return;
+				}
+
+				countGroups();
+
 				var check = function() {
 					fs.read('/tmp/iptvscan.status').then(function(txt) {
-						if (parseKv(txt).state === 'running')
-							window.setTimeout(check, 2000);
-						else
-							window.location.reload();
+						var s = parseKv(txt);
+
+						if (s.state === 'running') {
+							entered = true;
+							window.setTimeout(check, 1500);
+							return;
+						}
+
+						if (!entered && (Date.now() - t0) < 10000) {
+							window.setTimeout(check, 1500);
+							return;
+						}
+
+						stopScanTimers();
+
+						if (!entered) {
+							setStatusSpan(_('未启动'), '#d03030');
+							setLive('<span style="color:#d03030">' + _('10 秒内没有进入抓包状态') +
+								(s.msg ? '：' + esc(s.msg) : '') + '</span>');
+							setBtn(btn, false, _('开始抓包'));
+							return;
+						}
+
+						window.location.reload();
 					}).catch(function() {
-						window.setTimeout(check, 2000);
+						window.setTimeout(check, 1500);
 					});
 				};
 
-				window.setTimeout(check, 1500);
+				window.setTimeout(check, 1000);
 			}).catch(function(err) {
-				ui.addNotification(null,
-					E('p', {}, _('启动抓包失败：') + (err && err.message ? err.message : err)));
+				stopScanTimers();
+				setStatusSpan(_('空闲'), '#888');
+				setLive('<span style="color:#d03030">' + _('启动抓包失败：') +
+					esc(err && err.message ? err.message : err) + '</span>');
+				setBtn(btn, false, _('开始抓包'));
 			});
 		};
 
