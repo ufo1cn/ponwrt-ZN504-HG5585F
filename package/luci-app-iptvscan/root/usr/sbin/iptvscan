@@ -13,6 +13,8 @@
 #   iptvscan dev         打印当前实际用于抓包的设备名
 #   iptvscan scan-bg     后台抓一次（页面按钮）
 #   iptvscan scan        前台抓一次
+#   iptvscan sweep       主动探测：不用机顶盒换台，逐个 join 组播地址，有流即收录
+#   iptvscan sweep-bg    后台主动探测（页面按钮）
 #   iptvscan gen|list|status|clean|daemon
 #
 # 配置全部在 /etc/config/iptvscan，脚本内不硬编码账号和 VLAN。
@@ -23,6 +25,8 @@ CONF=iptvscan
 STATE=/tmp/iptvscan.status
 LOG=/tmp/iptvscan.log
 NAMES_TMP=/tmp/iptvscan.names
+NAME_DB=/etc/iptvscan-names.db
+SW_HITS=/tmp/iptvscan.sweep.hits
 
 MV_NET=iptvscan_mvlan
 MV_DEV=iptvscan_mvlan_dev
@@ -216,8 +220,11 @@ gen_m3u() {
 	[ -n "${DEF:-}" ] || DEF=5146
 	mkdir -p "$(dirname "$OUT")" 2>/dev/null
 	{ echo "#EXTM3U"; echo "# iptvscan $(date '+%Y-%m-%d %H:%M') $(wc -l < "$DB_PATH") 组"; } > "$OUT.tmp"
-	awk -v def="$DEF" -v names="$NAMES_TMP" '
-	BEGIN { while ((getline l < names) > 0) { if (l ~ /^#/ || l == "") continue; sp = index(l, " "); if (sp > 0) name[substr(l,1,sp-1)] = substr(l,sp+1) } }
+	awk -v def="$DEF" -v names="$NAMES_TMP" -v names2="$NAME_DB" '
+	BEGIN {
+		while ((getline l < names) > 0) { if (l ~ /^#/ || l == "") continue; sp = index(l, " "); if (sp > 0) name[substr(l,1,sp-1)] = substr(l,sp+1) }
+		while ((getline l < names2) > 0) { if (l ~ /^#/ || l == "") continue; sp = index(l, " "); if (sp > 0 && !(substr(l,1,sp-1) in name)) name[substr(l,1,sp-1)] = substr(l,sp+1) }
+	}
 	{ g = $1; u = $2; if (u == "-" || u == "") u = def; n = (g in name) ? name[g] : g
 	  print "#EXTINF:-1 tvg-id=\"" g "\" tvg-name=\"" n "\" group-title=\"IPTV\"," n
 	  print "rtp://" g ":" u }' "$DB_PATH" >> "$OUT.tmp"
@@ -341,6 +348,88 @@ do_use_creds() {
 	echo "已填入: user=${u:-（空）} pass=$( [ -n "${p:-}" ] && echo 已填 || echo 空 )"
 }
 
+sweep_nets() { gdef sweep_nets "239.77.0,239.77.1,239.253.43"; }
+sweep_port() { gdef sweep_port 5146; }
+sweep_conc() { gdef sweep_conc 3; }
+sweep_to()   { gdef sweep_timeout 2; }
+
+rtp_http_port() {
+	lp=$(uci -q get rtp2httpd.main.listen 2>/dev/null)
+	lp=${lp##*:}
+	case "${lp:-}" in ''|*[!0-9]*) lp=4022 ;; esac
+	echo "$lp"
+}
+
+# 主动探测：用本机 rtp2httpd 当探针，逐个 join，HTTP 200 说明该地址有流。
+# 不依赖机顶盒换台，纯路由器侧完成。
+do_sweep() {
+	: > "$SW_HITS"
+	nets=$(sweep_nets); port=$(sweep_port); conc=$(sweep_conc); to=$(sweep_to)
+	lp=$(rtp_http_port)
+	pidof rtp2httpd >/dev/null 2>&1 || {
+		write_status failed "rtp2httpd 没在跑：主动探测靠它转发组播" 0; return 1; }
+	up=$(uci -q get rtp2httpd.main.upstream_interface)
+	[ -n "${up:-}" ] || up=$(gdef raw_dev br-iptv)
+
+	total=0
+	for n in $(echo "$nets" | tr ',' ' '); do
+		case "$n" in *.*.*) total=$((total + 254)) ;; esac
+	done
+	[ "$total" -gt 0 ] || { write_status failed "扫描网段为空：格式如 239.77.0,239.77.1" 0; return 1; }
+	eta=$(( total * to / conc / 60 + 1 ))
+	write_status running "主动扫描 ${nets}:${port}，${total} 个地址，约 ${eta} 分钟（接口 ${up}）" 0
+
+	sw_probe() {
+		r=$(curl -m "$to" -s -o /dev/null -w '%{http_code}' \
+			"http://127.0.0.1:$lp/rtp/$1:$port" 2>/dev/null)
+		[ "$r" = "200" ] && echo "$1 $port" >> "$SW_HITS"
+		:
+	}
+
+	jobs=0; seen=0
+	for n in $(echo "$nets" | tr ',' ' '); do
+		case "$n" in *.*.*) ;; *) continue ;; esac
+		a=1
+		while [ "$a" -le 254 ]; do
+			sw_probe "$n.$a" &
+			jobs=$((jobs + 1)); seen=$((seen + 1))
+			if [ "$jobs" -ge "$conc" ]; then
+				wait; jobs=0
+				if [ $((seen % 30)) -lt "$conc" ]; then
+					write_status running "已扫 ${seen}/${total}，命中 $(wc -l < "$SW_HITS" | tr -d ' ') 组" 0
+				fi
+			fi
+			a=$((a + 1))
+		done
+	done
+	wait
+
+	hit=$(wc -l < "$SW_HITS" 2>/dev/null | tr -d ' '); [ -n "${hit:-}" ] || hit=0
+	if [ "$hit" -eq 0 ]; then
+		write_status failed "一个地址都没探到流：确认 br-iptv 上有组播、rtp2httpd upstream 指向它" 0
+		return 1
+	fi
+
+	DB_PATH=$(db)
+	[ -f "$DB_PATH" ] || : > "$DB_PATH"
+	cat "$DB_PATH" "$SW_HITS" 2>/dev/null | awk '
+		NF >= 2 && $1 ~ /^239\./ && $1 !~ /^239\.255\.255\./ { p[$1] = $2 }
+		END { for (i in p) print i, p[i] }
+	' | sort -t. -k1,1n -k2,2n -k3,3n -k4,4n > "$DB_PATH.tmp" && mv "$DB_PATH.tmp" "$DB_PATH"
+
+	gen_m3u > /tmp/iptvscan.gen.out 2>&1
+	rc=$?
+	reload_rtp2httpd >> /tmp/iptvscan.gen.out 2>&1
+	[ $rc -ne 0 ] && { write_status failed "$(head -n1 /tmp/iptvscan.gen.out)" 0; return 1; }
+	write_status done "主动扫描命中 ${hit} 组；$(head -n1 /tmp/iptvscan.gen.out)" \
+		"$(wc -l < "$DB_PATH" | tr -d ' ')"
+}
+
+do_sweep_count() {
+	[ -f "$SW_HITS" ] || { echo 0; return 0; }
+	wc -l < "$SW_HITS" 2>/dev/null | tr -d ' '
+}
+
 do_daemon() {
 	while :; do
 		iv=$(get interval); [ -n "${iv:-}" ] || iv=0
@@ -361,6 +450,9 @@ case "${1:-status}" in
 	use-creds) do_use_creds ;;
 	scan-bg) ( trap '' HUP; do_scan ) >/dev/null 2>&1 < /dev/null & echo started ;;
 	scan)    do_scan ;;
+	sweep-bg) ( trap '' HUP; do_sweep ) >/dev/null 2>&1 < /dev/null & echo started ;;
+	sweep)   do_sweep ;;
+	sweepcount) do_sweep_count ;;
 	count)   do_count ;;
 	gen)     gen_m3u && reload_rtp2httpd ;;
 	list)    cat "$(db)" ;;
@@ -368,5 +460,5 @@ case "${1:-status}" in
 	cred)    cat /tmp/iptvscan.cred 2>/dev/null ;;
 	clean)   : > "$(db)"; gen_m3u ;;
 	daemon)  do_daemon ;;
-	*)       echo "用法: $0 apply|probe|dev|sniff|sniff-bg|use-creds|scan-bg|scan|gen|list|status|cred|clean|daemon" >&2; exit 1 ;;
+	*)       echo "用法: $0 apply|probe|dev|sniff|sniff-bg|use-creds|scan-bg|scan|sweep|sweep-bg|sweepcount|gen|list|status|cred|clean|daemon" >&2; exit 1 ;;
 esac

@@ -54,7 +54,8 @@ return view.extend({
 			fs.read('/tmp/iptvscan.status').catch(function() { return ''; }),
 			fs.read('/etc/iptvscan-groups.db').catch(function() { return ''; }),
 			fs.read('/proc/net/dev').catch(function() { return ''; }),
-			fs.read('/tmp/iptvscan.cred').catch(function() { return ''; })
+			fs.read('/tmp/iptvscan.cred').catch(function() { return ''; }),
+			fs.read('/etc/iptvscan-names.db').catch(function() { return ''; })
 		]);
 	},
 
@@ -62,6 +63,14 @@ return view.extend({
 		var st = parseKv(data[2]);
 		var db = (data[3] || '').split('\n').filter(function(l) { return l.indexOf('239.') === 0; });
 		var cred = parseKv(data[5]);
+		var nameMap = {};
+
+		(data[6] || '').split('\n').forEach(function(line) {
+			var i = line.indexOf(' ');
+
+			if (i > 0)
+				nameMap[line.slice(0, i).trim()] = line.slice(i + 1).trim();
+		});
 		var nics = (data[4] || '').split('\n').map(function(l) {
 			return l.split(':')[0].trim();
 		}).filter(function(n) {
@@ -100,8 +109,10 @@ return view.extend({
 		else
 			db.forEach(function(line) {
 				var f = line.trim().split(/\s+/);
+				var nm = nameMap[f[0]] || f[2] || '';
+
 				tableHtml += '<tr><td>%s</td><td>%s</td><td>%s</td></tr>'
-					.format(esc(f[0]), esc(f[1] || '-'), esc(f[2] || ''));
+					.format(esc(f[0]), esc(f[1] || '-'), esc(nm));
 			});
 
 		tableHtml += '</table></div>';
@@ -416,6 +427,146 @@ return view.extend({
 				setLive('<span style="color:#d03030">' + _('启动抓包失败：') +
 					esc(err && err.message ? err.message : err) + '</span>');
 				setBtn(btn, false, _('开始抓包'));
+			});
+		};
+
+		var s3 = m.section(form.NamedSection, 'main', 'iptvscan', _('主动扫描（不需要机顶盒）'));
+		s3.anonymous = true;
+
+		o = s3.option(form.Value, 'sweep_nets', _('扫描网段'),
+			_('逗号分隔的 /24 前缀，每个网段扫 1–254。深圳电信实测在这三个段里：239.77.0、239.77.1、239.253.43'));
+		o.placeholder = '239.77.0,239.77.1,239.253.43';
+		o.default = '239.77.0,239.77.1,239.253.43';
+
+		o = s3.option(form.Value, 'sweep_port', _('组播端口'), _('深圳电信统一 5146'));
+		o.datatype = 'uinteger';
+		o.default = '5146';
+
+		o = s3.option(form.Value, 'sweep_conc', _('并发数'),
+			_('同时 join 的地址数。2–4 比较稳，开太大容易把正常流挤掉造成误判'));
+		o.datatype = 'uinteger';
+		o.default = '3';
+
+		o = s3.option(form.Value, 'sweep_timeout', _('单地址超时（秒）'),
+			_('有流的地址会持续送数据，2 秒足够判定；线路抖动大可以加到 3'));
+		o.datatype = 'uinteger';
+		o.default = '2';
+
+		o = s3.option(form.DummyValue, '_sweepnote', _('工作原理'));
+		o.rawhtml = true;
+		o.cfgvalue = function() {
+			return '<span class="cbi-value-description">' +
+				_('让本机 rtp2httpd 逐个去 join 组播，HTTP 返回 200 就说明这个地址真的有流，立即写进频道库并重新生成播放列表。全程不用动机顶盒，也不用等它换台。') +
+				'</span>';
+		};
+
+		o = s3.option(form.DummyValue, '_sweeplive', _('扫描进度'));
+		o.rawhtml = true;
+		o.cfgvalue = function() {
+			return '<div class="iptvscan-sweep-live" style="line-height:1.6"></div>';
+		};
+
+		var swTimer = null, swCntTimer = null, swCnt = 0;
+
+		function setSweepLive(html) {
+			var el = document.querySelector('.iptvscan-sweep-live');
+
+			if (el)
+				el.innerHTML = html;
+		}
+
+		function sweepCount() {
+			return fs.exec('/usr/sbin/iptvscan', [ 'sweepcount' ]).then(function(res) {
+				swCnt = parseInt(String((res && res.stdout) || '0').trim(), 10) || 0;
+			}).catch(function() {});
+		}
+
+		function stopSweepTimers() {
+			window.clearInterval(swTimer);
+			window.clearInterval(swCntTimer);
+			swTimer = null;
+			swCntTimer = null;
+		}
+
+		o = s3.option(form.Button, '_sweep', _('主动扫描'));
+		o.inputtitle = _('开始主动扫描');
+		o.inputstyle = 'apply';
+		o.onclick = function(ev) {
+			ev.preventDefault();
+
+			var btn = ev.currentTarget || ev.target;
+			var t0 = Date.now();
+			var entered = false;
+
+			swCnt = 0;
+			setSweepLive('⏳ ' + _('正在启动主动扫描…'));
+			setBtn(btn, true, _('正在启动…'));
+			stopSweepTimers();
+
+			var paint = function() {
+				var el = Math.floor((Date.now() - t0) / 1000);
+
+				setSweepLive('⏳ <b>' + _('主动扫描中') + '</b> ' + el + ' ' + _('秒') +
+					'　·　' + _('已命中') + ' <b>' + swCnt + '</b> ' + _('组') +
+					'<div style="color:#888;margin-top:.2em">' +
+					_('逐个地址 join 组播，命中一个收一个；扫完本页自动刷新。') + '</div>');
+
+				setBtn(btn, true, _('扫描中…') + ' ' + el + 's');
+			};
+
+			paint();
+			swTimer = window.setInterval(paint, 1000);
+			swCntTimer = window.setInterval(sweepCount, 4000);
+
+			return fs.exec('/usr/sbin/iptvscan', [ 'sweep-bg' ]).then(function(res) {
+				var out = String((res && res.stdout) || '').trim();
+
+				if (out !== 'started') {
+					stopSweepTimers();
+					setSweepLive('<span style="color:#d03030">' + _('后端没有返回 started：') +
+						esc(out || _('无输出')) + '</span>');
+					setBtn(btn, false, _('开始主动扫描'));
+					return;
+				}
+
+				sweepCount();
+
+				var check = function() {
+					fs.read('/tmp/iptvscan.status').then(function(txt) {
+						var s = parseKv(txt);
+
+						if (s.state === 'running') {
+							entered = true;
+							window.setTimeout(check, 1500);
+							return;
+						}
+
+						if (!entered && (Date.now() - t0) < 15000) {
+							window.setTimeout(check, 1500);
+							return;
+						}
+
+						stopSweepTimers();
+
+						if (!entered) {
+							setSweepLive('<span style="color:#d03030">' + _('15 秒内没有进入扫描状态') +
+								(s.msg ? '：' + esc(s.msg) : '') + '</span>');
+							setBtn(btn, false, _('开始主动扫描'));
+							return;
+						}
+
+						window.location.reload();
+					}).catch(function() {
+						window.setTimeout(check, 1500);
+					});
+				};
+
+				window.setTimeout(check, 1000);
+			}).catch(function(err) {
+				stopSweepTimers();
+				setSweepLive('<span style="color:#d03030">' + _('启动主动扫描失败：') +
+					esc(err && err.message ? err.message : err) + '</span>');
+				setBtn(btn, false, _('开始主动扫描'));
 			});
 		};
 
