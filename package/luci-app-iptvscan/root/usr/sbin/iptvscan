@@ -41,7 +41,7 @@ pon()      { v=$(get pon_iface); [ -n "${v:-}" ] || v=$(detect_pon); echo "$v"; 
 biz_vid()  { gdef biz_vid 45; }
 mv_vid()   { gdef mvlan_vid 50; }
 dur()      { gdef duration 60; }
-m3u()      { gdef m3u_path /www/iptv.m3u; }
+m3u()      { gdef m3u_path /www/iptv-scan.m3u; }
 db()       { gdef db_path /etc/iptvscan-groups.db; }
 
 write_status() {
@@ -191,6 +191,52 @@ reload_rtp2httpd() {
 	:
 }
 
+# 扫描结果只落在暂存文件（m3u_path），不直接覆盖 rtp2httpd 正在读的那份。
+# 生效要用户按「应用到播放列表」：备份旧表 → 覆盖 → 通知 rtp2httpd 重读。
+live_m3u() {
+	sec=$(gdef rtp2httpd_section main)
+	raw=$(uci -q get "rtp2httpd.$sec.external_m3u" 2>/dev/null)
+	set -- $raw
+	raw=${1:-}
+	case "$raw" in
+		file://*) echo "${raw#file://}" ;;
+		/*)       echo "$raw" ;;
+		*)        echo "" ;;
+	esac
+}
+
+m3u_lines() {
+	[ -f "${1:-}" ] && awk '/^#EXTINF/ { n++ } END { print n + 0 }' "$1" 2>/dev/null || echo 0
+}
+
+do_m3usum() {
+	stg=$(m3u); liv=$(live_m3u)
+	echo "scan=$stg"
+	echo "scan_n=$(m3u_lines "$stg")"
+	echo "live=${liv:-}"
+	echo "live_n=$(m3u_lines "$liv")"
+}
+
+do_publish() {
+	src=$(m3u)
+	[ -s "$src" ] || { echo "扫描结果为空：先跑一次扫描"; return 1; }
+	n=$(m3u_lines "$src")
+	tgt=$(live_m3u)
+	if [ -z "${tgt:-}" ]; then
+		echo "rtp2httpd 的 external_m3u 不是本地文件（可能是 http 源或为空），没法直接覆盖"
+		return 1
+	fi
+	if [ "$tgt" = "$src" ]; then
+		reload_rtp2httpd >/dev/null 2>&1
+		echo "生效文件本来就是扫描结果，已通知 rtp2httpd 重读（${n} 条）"
+		return 0
+	fi
+	if [ -f "$tgt" ]; then cp -f "$tgt" "$tgt.bak" 2>/dev/null; fi
+	cp -f "$src" "$tgt" 2>/dev/null || { echo "写入 $tgt 失败"; return 1; }
+	reload_rtp2httpd >/dev/null 2>&1 || true
+	echo "已用扫描结果替换 $tgt（${n} 条），旧表备份为 $tgt.bak，已通知 rtp2httpd 重读"
+}
+
 extract() {
 	log=$1; DB=$DB_PATH
 	{ grep -oE 'igmp v[0-9] (report|leave) 239[0-9.]*' "$log" 2>/dev/null | awk '{print $NF}'
@@ -254,9 +300,9 @@ do_scan() {
 	extract "$LOG"
 	gen_m3u > /tmp/iptvscan.gen.out 2>&1
 	rc=$?
-	reload_rtp2httpd >> /tmp/iptvscan.gen.out 2>&1
+	[ "$(m3u)" = "$(live_m3u)" ] && reload_rtp2httpd >> /tmp/iptvscan.gen.out 2>&1
 	[ $rc -ne 0 ] && { write_status failed "$(head -n1 /tmp/iptvscan.gen.out)" 0; return 1; }
-	write_status done "$(head -n1 /tmp/iptvscan.gen.out) [$dev]" "$(wc -l < "$DB_PATH")"
+	write_status done "$(head -n1 /tmp/iptvscan.gen.out)；结果在 $(m3u)，点「应用到播放列表」才生效 [$dev]" "$(wc -l < "$DB_PATH")"
 }
 
 do_count() {
@@ -469,9 +515,9 @@ do_sweep() {
 
 	gen_m3u > /tmp/iptvscan.gen.out 2>&1
 	rc=$?
-	reload_rtp2httpd >> /tmp/iptvscan.gen.out 2>&1
+	[ "$(m3u)" = "$(live_m3u)" ] && reload_rtp2httpd >> /tmp/iptvscan.gen.out 2>&1
 	[ $rc -ne 0 ] && { write_status failed "$(head -n1 /tmp/iptvscan.gen.out)" 0; return 1; }
-	write_status done "主动扫描命中 ${hit} 组；$(head -n1 /tmp/iptvscan.gen.out)" \
+	write_status done "主动扫描命中 ${hit} 组，结果已存 $(m3u)（点「应用到播放列表」才生效）" \
 		"$(wc -l < "$DB_PATH" | tr -d ' ')"
 }
 
@@ -503,6 +549,8 @@ case "${1:-status}" in
 	sweep-bg) ( trap '' HUP; do_sweep ) >/dev/null 2>&1 < /dev/null & echo started ;;
 	sweep)   do_sweep ;;
 	sweepconf) do_sweepconf "${2:-}" ;;
+	publish) do_publish ;;
+	m3usum)  do_m3usum ;;
 	sweepcount) do_sweep_count ;;
 	count)   do_count ;;
 	gen)     gen_m3u && reload_rtp2httpd ;;
@@ -511,5 +559,5 @@ case "${1:-status}" in
 	cred)    cat /tmp/iptvscan.cred 2>/dev/null ;;
 	clean)   : > "$(db)"; gen_m3u ;;
 	daemon)  do_daemon ;;
-	*)       echo "用法: $0 apply|probe|dev|sniff|sniff-bg|use-creds|scan-bg|scan|sweep|sweep-bg|sweepcount|gen|list|status|cred|clean|daemon" >&2; exit 1 ;;
+	*)       echo "用法: $0 apply|probe|dev|sniff|sniff-bg|use-creds|scan-bg|scan|sweep|sweep-bg|sweepconf|publish|m3usum|sweepcount|gen|list|status|cred|clean|daemon" >&2; exit 1 ;;
 esac

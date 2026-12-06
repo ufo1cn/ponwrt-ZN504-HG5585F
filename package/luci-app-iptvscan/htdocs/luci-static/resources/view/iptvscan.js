@@ -175,8 +175,8 @@ return view.extend({
 		o.datatype = 'uinteger';
 		o.default = '60';
 
-		o = s.option(form.Value, 'm3u_path', _('播放列表路径'), _('rtp2httpd 的外部 M3U 指向这里'));
-		o.default = '/www/iptv.m3u';
+		o = s.option(form.Value, 'm3u_path', _('扫描结果文件（暂存）'), _('扫描只写这里，不会影响 rtp2httpd 正在播的表；要生效去下面「播放列表」点应用'));
+		o.default = '/www/iptv-scan.m3u';
 
 		o = s.option(form.Flag, 'rtp2httpd_sync', _('应用线路时同步 rtp2httpd'),
 			_('把 rtp2httpd 的 upstream_interface 改成实际抓包设备，切换模式下必须开'));
@@ -596,6 +596,71 @@ return view.extend({
 			});
 		};
 
+		var s4 = m.section(form.NamedSection, 'main', 'iptvscan', _('播放列表：扫描结果与生效文件'));
+		s4.anonymous = true;
+
+		o = s4.option(form.DummyValue, '_m3usum', _('文件状态'));
+		o.rawhtml = true;
+		o.cfgvalue = function() {
+			return '<div class="iptvscan-m3u-sum" style="line-height:1.7">' +
+				_('读取中…') + '</div>';
+		};
+
+		o = s4.option(form.Button, '_publish', _('生效'));
+		o.inputtitle = _('应用到播放列表');
+		o.inputstyle = 'apply';
+		o.onclick = function(ev) {
+			ev.preventDefault();
+
+			var btn = ev.currentTarget || ev.target;
+			var old = btn.tagName === 'INPUT' ? btn.value : btn.textContent;
+
+			setBtn(btn, true, _('应用中…'));
+
+			return fs.exec('/usr/sbin/iptvscan', [ 'publish' ]).then(function(res) {
+				var txt = ((res && (res.stdout || res.stderr)) || '').trim() || _('无输出');
+
+				ui.addNotification(null, E('p', {}, txt));
+				window.setTimeout(function() { window.location.reload(); }, 1500);
+			}).catch(function(err) {
+				setBtn(btn, false, old);
+				ui.addNotification(null, E('p', {}, _('应用失败：') +
+					(err && err.message ? err.message : err)));
+			});
+		};
+
+		function paintM3uSum(tryN) {
+			var el = document.querySelector('.iptvscan-m3u-sum');
+
+			if (!el) {
+				if ((tryN || 0) < 25)
+					window.setTimeout(function() { paintM3uSum((tryN || 0) + 1); }, 200);
+				return;
+			}
+
+			fs.exec('/usr/sbin/iptvscan', [ 'm3usum' ]).then(function(res) {
+				var v = parseKv(String((res && res.stdout) || ''));
+
+				var html = '<div>' + _('扫描结果') + '：<b>' + esc(v.scan || '-') + '</b>　' +
+					(v.scan_n || '0') + ' ' + _('条') + '</div>';
+
+				if (v.live)
+					html += '<div>' + _('当前生效') + '：<b>' + esc(v.live) + '</b>　' +
+						(v.live_n || '0') + ' ' + _('条') + '</div>';
+				else
+					html += '<div>' + _('当前生效') + '：<b>' + _('未指向本地文件') + '</b></div>';
+
+				if (v.scan === v.live)
+					html += '<div style="color:#888">' + _('两边是同一个文件，扫描会直接生效；建议把扫描结果换到独立文件') + '</div>';
+				else
+					html += '<div style="color:#888">' + _('应用会用扫描结果覆盖生效文件，旧表备份为 .bak，并通知 rtp2httpd 重读') + '</div>';
+
+				el.innerHTML = html;
+			}).catch(function() {
+				el.innerHTML = '<span style="color:#d03030">' + _('读取失败') + '</span>';
+			});
+		}
+
 		var node = m.render();
 
 		var applyMode = function() {
@@ -616,6 +681,8 @@ return view.extend({
 				sel.addEventListener('change', applyMode);
 				applyMode();
 			}
+
+			paintM3uSum();
 		});
 
 		return node;
