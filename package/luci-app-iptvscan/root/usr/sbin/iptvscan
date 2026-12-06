@@ -291,13 +291,16 @@ gen_m3u() {
 		if [ "$fd" = "mirror" ]; then ok=1; elif ip_held; then ok=1; fi
 		if [ "$ok" = "1" ]; then
 			lip=$(lan_ip); rp=$(rtp_http_port)
+			# 同一路单播会有多条记录（不同服务器/不同抓取时刻），按「去掉主机和查询串的路径」去重，留最新那条
+			awk '{ a[NR] = $0 } END { for (i = NR; i > 0; i--) { k = a[i]; sub(/^[^\/]*\//, "", k); sub(/\?.*/, "", k); if (k in seen) continue; seen[k] = 1; print a[i] } }' "$u" > /tmp/iptvscan-uni.tmp 2>/dev/null
 			while read -r p; do
 				[ -n "$p" ] || continue
 				h=${p%%/*}
 				{ echo "#EXTINF:-1 tvg-id=\"$h\" group-title=\"单播\",单播 $h"
 				  echo "http://$lip:$rp/rtsp/$p"; } >> "$OUT"
 				nu=$((nu + 1))
-			done < "$u"
+			done < /tmp/iptvscan-uni.tmp
+			rm -f /tmp/iptvscan-uni.tmp
 		fi
 	fi
 
