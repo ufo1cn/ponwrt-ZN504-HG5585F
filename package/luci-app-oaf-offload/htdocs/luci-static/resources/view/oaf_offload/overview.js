@@ -152,6 +152,20 @@ return view.extend({
 			}, title);
 		}
 
+		// 新版「家长控制」界面（luci-app-oaf）自带关闭硬件加速（fwx.advanced.disable_hnat），
+		// 它走 /usr/bin/hnat.sh 把 firewall 三个卸载值写 0 且不保存原值、不恢复，
+		// 和本页的自动让路是同一件事的两套实现，同时开容易互相覆盖。
+		var hnatHint = '';
+		if (st.ui_oaf) {
+			hnatHint = on(st.disable_hnat)
+				? E('div', { 'style': 'color:#d08a00;border-left:3px solid #d08a00;padding:.5em .8em;margin:.2em 0 .8em;background:rgba(208,138,0,.08)' }, [
+					E('strong', {}, _('两套机制都开着：') + ' '),
+					_('「家长控制」界面的关闭硬件加速已启用（fwx.advanced.disable_hnat=1），它保存时会把防火墙卸载写 0 却不恢复，和本页的自动让路会互相覆盖。建议只留一套：要么关掉下面的「OAF 启动时关闭卸载」交给家长控制，要么把家长控制里的 disable_hnat 关掉、由本页统一管理。')
+				])
+				: E('div', { 'style': 'color:#888;margin:.2em 0 .8em' },
+					_('检测到「家长控制」界面（luci-app-oaf）。它也能关闭硬件加速（fwx.advanced.disable_hnat，当前为关闭），两套不要同时开。'));
+		}
+
 		return E([], [
 			warn,
 			E('div', { 'class': 'cbi-section' }, [
@@ -160,6 +174,7 @@ return view.extend({
 			]),
 			E('div', { 'class': 'cbi-section' }, [
 				E('h3', {}, _('自动让路')),
+				hnatHint,
 				E('p', { 'class': 'cbi-section-descr' },
 					_('由 /etc/init.d/appfilter 读取：服务启动时调用 oaf-offload on 并把原设置存下来，停止时按需写回。')),
 				checkRow(cbDisable, _('OAF 启动时关闭卸载'),
