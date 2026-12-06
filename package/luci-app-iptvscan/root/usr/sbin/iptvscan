@@ -195,14 +195,14 @@ extract() {
 
 	awk '{
 		for (i = 1; i <= NF; i++)
-			if ($i ~ /^239\.[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) {
+			if ($i ~ /^239\.[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+:?$/) { sub(/:$/, "", $i);
 				split($i, a, "."); print a[1]"."a[2]"."a[3]"."a[4], a[5]; break
 			}
 	}' "$log" 2>/dev/null | sort -u > /tmp/iptvscan.pairs
 
 	[ -f "$DB" ] || : > "$DB"
 	cat "$DB" /tmp/iptvscan.pairs /tmp/iptvscan.groups 2>/dev/null | awk '
-		$1 !~ /^239\./ { next }
+		$1 !~ /^239\./ || $1 ~ /^239\.255\.255\./ { next }
 		{ ip = $1; if ($2 != "" && $2 != "-") port[ip] = $2; else if (!(ip in port)) port[ip] = "-"; seen[ip] = 1 }
 		END { for (ip in seen) print ip, port[ip] }
 	' | sort -t. -k1,1n -k2,2n -k3,3n -k4,4n > "$DB.tmp" && mv "$DB.tmp" "$DB"
@@ -238,7 +238,7 @@ do_scan() {
 
 	write_status running "抓包中（${DUR}s，$dev），请逐个换台" 0
 	rm -f "$LOG"
-	tcpdump -i "$dev" -n -s 128 -l 'igmp or (udp and net 239.0.0.0/8)' -c 6000 > "$LOG" 2>/tmp/iptvscan.err &
+	tcpdump -i "$dev" -n -s 128 -l 'igmp or (udp and net 239.0.0.0/8)' -c 200000 > "$LOG" 2>/tmp/iptvscan.err &
 	pid=$!
 	sleep "$DUR"
 	kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
@@ -248,8 +248,13 @@ do_scan() {
 	gen_m3u > /tmp/iptvscan.gen.out 2>&1
 	rc=$?
 	reload_rtp2httpd >> /tmp/iptvscan.gen.out 2>&1
-	[ $rc -ne 0 ] && { write_status failed "$(tail -n1 /tmp/iptvscan.gen.out)" 0; return 1; }
-	write_status done "$(tail -n1 /tmp/iptvscan.gen.out) [$dev]" "$(wc -l < "$DB_PATH")"
+	[ $rc -ne 0 ] && { write_status failed "$(head -n1 /tmp/iptvscan.gen.out)" 0; return 1; }
+	write_status done "$(head -n1 /tmp/iptvscan.gen.out) [$dev]" "$(wc -l < "$DB_PATH")"
+}
+
+do_count() {
+	[ -s "$LOG" ] || { echo 0; return 0; }
+	grep -oE '239\.[0-9]+\.[0-9]+\.[0-9]+' "$LOG" 2>/dev/null | sort -u | wc -l
 }
 
 do_apply() {
@@ -356,6 +361,7 @@ case "${1:-status}" in
 	use-creds) do_use_creds ;;
 	scan-bg) ( trap '' HUP; do_scan ) >/dev/null 2>&1 < /dev/null & echo started ;;
 	scan)    do_scan ;;
+	count)   do_count ;;
 	gen)     gen_m3u && reload_rtp2httpd ;;
 	list)    cat "$(db)" ;;
 	status)  cat "$STATE" 2>/dev/null || echo "state=idle" ;;

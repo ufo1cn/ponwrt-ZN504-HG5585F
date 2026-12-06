@@ -8,6 +8,7 @@
 				"/etc/iptvscan-groups.db": [ "read" ],
 				"/tmp/iptvscan.cred": [ "read" ],
 				"/www/iptv.m3u": [ "read" ],
+				"/www/iptv-scan.m3u": [ "read" ],
 				"/proc/net/dev": [ "read" ]
 			},
 			"ubus": {
