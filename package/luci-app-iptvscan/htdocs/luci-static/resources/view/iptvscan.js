@@ -120,6 +120,28 @@ return view.extend({
 		var m = new form.Map('iptvscan', _('IPTV 组播接入与频道扫描'),
 			_('两种线路形态二选一：组播 VLAN 上能收到裸组播就走 mvlan；组播锁在机顶盒 PPPoE 会话里就让路由器接管拨号走 pppoe。选 auto 会先探测再决定。'));
 
+		/* 使用说明：把「先点哪个、再点哪个」直接摆在页面上，不用对着按钮猜顺序 */
+		var s0 = m.section(form.NamedSection, 'main', 'iptvscan', _('使用说明：按顺序点'));
+		s0.anonymous = true;
+
+		o = s0.option(form.DummyValue, '_guide', _('三种情况'));
+		o.rawhtml = true;
+		o.cfgvalue = function() {
+			return '<div style="border-left:3px solid #1a73e8;background:rgba(26,115,232,.07);' +
+				'padding:.6em .9em;line-height:1.85">' +
+				'<div><b>' + _('一、不用机顶盒（最快，推荐）') + '</b>：' +
+				_('到下面「主动扫描」区先点 ① 自动识别并填入，再点 ② 开始主动扫描；扫完到最下面「播放列表」区点 ③ 应用到播放列表。') +
+				'</div>' +
+				'<div><b>' + _('二、有机顶盒、能拿遥控换台') + '</b>：' +
+				_('到「状态与操作」区先点 ① 自动识别并填入（线路参数），再点 ② 应用线路，最后点 ③ 开始抓包，然后逐个换台。') +
+				'</div>' +
+				'<div><b>' + _('三、只知道机顶盒的拨号账号') + '</b>：' +
+				_('路线模式选 PPPoE 接管拨号，先点「嗅探拨号凭据」（期间把机顶盒断电重启），再点「填入 PPPoE 字段」，之后按第二条走。') +
+				'</div>' +
+				'<div style="color:#888">' + _('扫描只写暂存文件，不影响 rtp2httpd 正在播的表；点「应用到播放列表」才生效，旧表会自动备份成 .bak。') +
+				'</div></div>';
+		};
+
 		var s = m.section(form.NamedSection, 'main', 'iptvscan', _('线路与扫描设置'));
 		s.anonymous = true;
 
@@ -200,6 +222,14 @@ return view.extend({
 		var s2 = m.section(form.NamedSection, 'main', 'iptvscan', _('状态与操作'));
 		s2.anonymous = true;
 
+		o = s2.option(form.DummyValue, '_opguide', _('操作顺序'));
+		o.rawhtml = true;
+		o.cfgvalue = function() {
+			return '<span class="cbi-value-description">' +
+				_('① 先点「自动识别并填入」，自动读出业务 VLAN、组播 VLAN 和抓包接口（识别时请让机顶盒正在播放，或先切一个台）；② 再点「应用线路」把配置落地；③ 最后点「开始抓包」，用遥控逐个换台，每个台停 2 秒以上。') +
+				'</span>';
+		};
+
 		o = s2.option(form.DummyValue, '_status', _('扫描状态'));
 		o.rawhtml = true;
 		o.cfgvalue = function() { return statusHtml; };
@@ -239,7 +269,7 @@ return view.extend({
 		}
 
 		o = s2.option(form.Button, '_scanconf', _('线路参数'));
-		o.inputtitle = _('自动识别并填入');
+		o.inputtitle = _('① 自动识别并填入');
 		o.inputstyle = 'action';
 		o.onclick = function(ev) {
 			ev.preventDefault();
@@ -272,7 +302,7 @@ return view.extend({
 		o.onclick = function(ev) { ev.preventDefault(); return runAndReport('probe', [ 'probe' ], _('检测结果')); };
 
 		o = s2.option(form.Button, '_apply', _('应用线路'));
-		o.inputtitle = _('应用线路');
+		o.inputtitle = _('② 应用线路');
 		o.inputstyle = 'apply';
 		o.onclick = function(ev) { ev.preventDefault(); return runAndReport('apply', [ 'apply' ], _('已应用')); };
 
@@ -368,7 +398,7 @@ return view.extend({
 		}
 
 		o = s2.option(form.Button, '_scan', _('立即扫描'));
-		o.inputtitle = _('开始抓包');
+		o.inputtitle = _('③ 开始抓包');
 		o.inputstyle = 'apply';
 		o.onclick = function(ev) {
 			ev.preventDefault();
@@ -411,7 +441,7 @@ return view.extend({
 					setStatusSpan(_('未启动'), '#d03030');
 					setLive('<span style="color:#d03030">' + _('后端没有返回 started：') +
 						esc(out || _('无输出')) + '</span>');
-					setBtn(btn, false, _('开始抓包'));
+					setBtn(btn, false, _('③ 开始抓包'));
 					return;
 				}
 
@@ -438,7 +468,7 @@ return view.extend({
 							setStatusSpan(_('未启动'), '#d03030');
 							setLive('<span style="color:#d03030">' + _('10 秒内没有进入抓包状态') +
 								(s.msg ? '：' + esc(s.msg) : '') + '</span>');
-							setBtn(btn, false, _('开始抓包'));
+							setBtn(btn, false, _('③ 开始抓包'));
 							return;
 						}
 
@@ -454,12 +484,20 @@ return view.extend({
 				setStatusSpan(_('空闲'), '#888');
 				setLive('<span style="color:#d03030">' + _('启动抓包失败：') +
 					esc(err && err.message ? err.message : err) + '</span>');
-				setBtn(btn, false, _('开始抓包'));
+				setBtn(btn, false, _('③ 开始抓包'));
 			});
 		};
 
 		var s3 = m.section(form.NamedSection, 'main', 'iptvscan', _('主动扫描（不需要机顶盒）'));
 		s3.anonymous = true;
+
+		o = s3.option(form.DummyValue, '_sweepguide', _('操作顺序'));
+		o.rawhtml = true;
+		o.cfgvalue = function() {
+			return '<span class="cbi-value-description">' +
+				_('① 先点「自动识别并填入」：从已有频道库和台名表推出网段与端口（扫过一次后也能识别，可以直接跳过这步）；② 再点「开始主动扫描」，全程不用动机顶盒；③ 扫完到最下面「播放列表」区点「应用到播放列表」，rtp2httpd 才会用上新表。') +
+				'</span>';
+		};
 
 		o = s3.option(form.Value, 'sweep_nets', _('扫描网段'),
 			_('逗号分隔的 /24 前缀，每个网段扫 1–254。深圳电信实测在这三个段里：239.77.0、239.77.1、239.253.43'));
@@ -495,7 +533,7 @@ return view.extend({
 		};
 
 		o = s3.option(form.Button, '_sweepconf', _('网段与端口'));
-		o.inputtitle = _('自动识别并填入');
+		o.inputtitle = _('① 自动识别并填入');
 		o.inputstyle = 'action';
 		o.onclick = function(ev) {
 			ev.preventDefault();
@@ -543,7 +581,7 @@ return view.extend({
 		}
 
 		o = s3.option(form.Button, '_sweep', _('主动扫描'));
-		o.inputtitle = _('开始主动扫描');
+		o.inputtitle = _('② 开始主动扫描');
 		o.inputstyle = 'apply';
 		o.onclick = function(ev) {
 			ev.preventDefault();
@@ -579,7 +617,7 @@ return view.extend({
 					stopSweepTimers();
 					setSweepLive('<span style="color:#d03030">' + _('后端没有返回 started：') +
 						esc(out || _('无输出')) + '</span>');
-					setBtn(btn, false, _('开始主动扫描'));
+					setBtn(btn, false, _('② 开始主动扫描'));
 					return;
 				}
 
@@ -605,7 +643,7 @@ return view.extend({
 						if (!entered) {
 							setSweepLive('<span style="color:#d03030">' + _('15 秒内没有进入扫描状态') +
 								(s.msg ? '：' + esc(s.msg) : '') + '</span>');
-							setBtn(btn, false, _('开始主动扫描'));
+							setBtn(btn, false, _('② 开始主动扫描'));
 							return;
 						}
 
@@ -620,12 +658,20 @@ return view.extend({
 				stopSweepTimers();
 				setSweepLive('<span style="color:#d03030">' + _('启动主动扫描失败：') +
 					esc(err && err.message ? err.message : err) + '</span>');
-				setBtn(btn, false, _('开始主动扫描'));
+				setBtn(btn, false, _('② 开始主动扫描'));
 			});
 		};
 
 		var s4 = m.section(form.NamedSection, 'main', 'iptvscan', _('播放列表：扫描结果与生效文件'));
 		s4.anonymous = true;
+
+		o = s4.option(form.DummyValue, '_m3uguide', _('操作顺序'));
+		o.rawhtml = true;
+		o.cfgvalue = function() {
+			return '<span class="cbi-value-description">' +
+				_('扫描或抓包只写上面那个暂存文件，正在播的表不动。确认扫描结果条数没问题后，点「应用到播放列表」：备份旧表为 .bak，覆盖生效文件并通知 rtp2httpd 重读，几秒后新频道就能播。') +
+				'</span>';
+		};
 
 		o = s4.option(form.DummyValue, '_m3usum', _('文件状态'));
 		o.rawhtml = true;
@@ -635,7 +681,7 @@ return view.extend({
 		};
 
 		o = s4.option(form.Button, '_publish', _('生效'));
-		o.inputtitle = _('应用到播放列表');
+		o.inputtitle = _('③ 应用到播放列表');
 		o.inputstyle = 'apply';
 		o.onclick = function(ev) {
 			ev.preventDefault();
