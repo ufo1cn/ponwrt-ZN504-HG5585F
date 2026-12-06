@@ -404,6 +404,7 @@ do_sweep() {
 	done
 	wait
 
+	sort -u "$SW_HITS" > "$SW_HITS.u" 2>/dev/null && mv "$SW_HITS.u" "$SW_HITS"
 	hit=$(wc -l < "$SW_HITS" 2>/dev/null | tr -d ' '); [ -n "${hit:-}" ] || hit=0
 	if [ "$hit" -eq 0 ]; then
 		write_status failed "一个地址都没探到流：确认 br-iptv 上有组播、rtp2httpd upstream 指向它" 0
