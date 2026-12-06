@@ -325,6 +325,24 @@ return view.extend({
 			});
 		};
 
+		o = sstb.option(form.Button, '_takeover', _('手动接管与让路'));
+		o.inputtitle = _('立即接管');
+		o.inputstyle = 'action';
+		o.description = _('改 MAC + 按 token 里记的地址点名要，把身份接过来。机顶盒还在线时别点。');
+		o.onclick = function(ev) {
+			ev.preventDefault();
+			return runAndReport('takeover', [ 'takeover' ], _('接管'));
+		};
+
+		o = sstb.option(form.Button, '_stbrel', _('让路'));
+		o.inputtitle = _('立即让路');
+		o.inputstyle = 'action';
+		o.description = _('不用等 guard，马上把借来的身份还回去。');
+		o.onclick = function(ev) {
+			ev.preventDefault();
+			return runAndReport('release', [ 'release' ], _('让路'));
+		};
+
 		/* 单播取流的两条腿：token 会过期，借来的身份也会过期，各管一条计时 */
 		var stk = m.section(form.NamedSection, 'main', 'iptvscan', _('单播取流：token 与身份续期'));
 		stk.anonymous = true;

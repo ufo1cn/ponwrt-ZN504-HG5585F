@@ -816,7 +816,20 @@ EOS
 	rm -f /tmp/iptvscan-lease
 	ip link set dev br-iptv address "$m" 2>/dev/null
 	sleep 1
-	udhcpc -i br-iptv -q -n -t 10 -T 3 -f -s /tmp/iptvscan-udhcp.sh > /tmp/iptvscan-dhcp.log 2>&1
+	# 机顶盒是拿着 Requested-IP 去点名要地址的；token 的 accountinfo 里记着那个 IP。
+	# 用 -r 点名要同一个，才不会出现「地址漂到别的网段、token 立刻作废」。
+	want=$(token_ip)
+	if [ -n "${want:-}" ]; then
+		echo "token_ip=$want 点名要这个地址"
+		udhcpc -i br-iptv -r "$want" -q -n -t 10 -T 3 -f -s /tmp/iptvscan-udhcp.sh > /tmp/iptvscan-dhcp.log 2>&1
+	else
+		echo "token_ip=（没学到地址，退回 DISCOVER）"
+		udhcpc -i br-iptv -q -n -t 10 -T 3 -f -s /tmp/iptvscan-udhcp.sh > /tmp/iptvscan-dhcp.log 2>&1
+	fi
+	if [ ! -s /tmp/iptvscan-lease ]; then
+		# 点名要不到就再撞一次，至少把身份占上
+		[ -n "${want:-}" ] && udhcpc -i br-iptv -q -n -t 10 -T 3 -f -s /tmp/iptvscan-udhcp.sh > /tmp/iptvscan-dhcp.log 2>&1
+	fi
 	if [ ! -s /tmp/iptvscan-lease ]; then
 		echo "result=fail 没拿到 IPTV 地址（机顶盒身份可能没释放，或接入侧还没认这个 MAC）"
 		tail -n 3 /tmp/iptvscan-dhcp.log 2>/dev/null
@@ -826,7 +839,12 @@ EOS
 	# 单播服务器在 183.59.x，借机顶盒的网关走一段
 	ip route replace 183.59.0.0/16 via "$gw" dev br-iptv 2>/dev/null
 	id_stamp; save_net
-	echo "result=ok addr=$a gw=$gw mac=$m"
+	if [ -n "${want:-}" ] && [ "$a" != "$want" ]; then
+		echo "result=ok addr=$a gw=$gw mac=$m token_ip=$want drift=1"
+		echo "warning=地址和 token 里的不一致（实测源 IP 不校验，token 多半仍可用；若 503 再重新学）"
+	else
+		echo "result=ok addr=$a gw=$gw mac=$m token_ip=${want:-} drift=0"
+	fi
 }
 
 stb_dhcp_probe() {	# 2 秒内有没有「机顶盒自己在要地址」的包 → 1
@@ -902,6 +920,24 @@ learn_time() { v=$(gdef learn_time 90); case "$v" in ''|*[!0-9]*) v=90 ;; esac; 
 lan_ip()     { v=$(uci -q get network.lan.ipaddr 2>/dev/null); [ -n "${v:-}" ] || v=192.168.10.1; echo "${v%%/*}"; }
 uni_db()     { gdef unicast_db /etc/iptvscan-unicast; }
 NET_FILE=/etc/iptvscan-net
+
+token_ip() {	# token 的 accountinfo 里记着当时那个 IP，接管时要点名要同一个
+	grep -aoE '10\.[0-9]+\.[0-9]+\.[0-9]+' "$(uni_db)" 2>/dev/null \
+		| sort | uniq -c | sort -rn | awk 'NR == 1 { print $2 }'
+}
+
+do_tokenip() {
+	u=$(uni_db)
+	[ -s "$u" ] || { echo "result=none 还没学到单播地址，先学一次"; return 1; }
+	echo "token_ip=$(token_ip)"
+	n=0
+	while read -r p; do
+		[ -n "$p" ] || continue
+		n=$((n + 1))
+		t=$(echo "$p" | grep -aoE '10\.[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
+		echo "[$n] ip=${t:-?} host=$(echo "$p" | cut -d/ -f1)"
+	done < "$u"
+}
 
 save_net() {	# 记下当前 IPTV 网段（前三段），供 mirror 配旁路地址用
 	a=$(ip -4 -o addr show dev br-iptv 2>/dev/null | awk '$4 !~ /^169\.254\./ {print $4; exit}')
@@ -994,6 +1030,7 @@ do_feedstat() {
 	echo "feed=$fd"
 	echo "stb=$state held=$held"
 	echo "learned=$n db=$u"
+	echo "token_ip=$(token_ip)"
 	[ -s /tmp/iptvscan-learn.state ] && echo "learn=$(cat /tmp/iptvscan-learn.state)"
 	case "$fd" in
 		off) echo "unicast=off 只出组播" ;;
@@ -1086,6 +1123,7 @@ case "${1:-status}" in
 	guard-bg) do_guard_bg ;;
 	release) do_release ;;
 	takeover) do_takeover ;;
+	tokenip)  do_tokenip ;;
 	learn)   do_learn ;;
 	learn-bg) do_learn_bg ;;
 	fetch)   do_fetch "${2:-}" ;;
@@ -1098,5 +1136,5 @@ case "${1:-status}" in
 	cred)    cat /tmp/iptvscan.cred 2>/dev/null ;;
 	clean)   : > "$(db)"; gen_m3u ;;
 	daemon)  do_daemon ;;
-	*)       echo "用法: $0 apply|probe|dev|sniff|sniff-bg|scanconf|use-creds|scan-bg|scan|sweep|sweep-bg|sweepconf|publish|m3usum|sweepcount|tokstat|token|ident|identstat|stbstat|guard|guard-bg|release|takeover|learn|learn-bg|fetch|mirror|feedstat|gen|list|status|cred|clean|daemon" >&2; exit 1 ;;
+	*)       echo "用法: $0 apply|probe|dev|sniff|sniff-bg|scanconf|use-creds|scan-bg|scan|sweep|sweep-bg|sweepconf|publish|m3usum|sweepcount|tokstat|token|ident|identstat|stbstat|guard|guard-bg|release|takeover|tokenip|learn|learn-bg|fetch|mirror|feedstat|gen|list|status|cred|clean|daemon" >&2; exit 1 ;;
 esac
