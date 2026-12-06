@@ -375,6 +375,7 @@ return view.extend({
 				_('① token：2026-12-07 实测，URL 里的 it 参数、accountinfo 的时间戳、accountinfo 里记的源 IP，服务端一个都不校验——昨天学的 URL 隔 3 小时、换 IP、改时间戳、删 it 全部仍然 200。所以 token 实际上不会过期，默认按「不过期」处理。') +
 				'<br>' + _('② 身份：路由器借的是机顶盒的 MAC 和地址。这一条真的会掉：DHCP 租约 1800 秒，或者机顶盒上线触发让路。单播断流基本都是这一条没了，不是 token 失效。') +
 				'<br>' + _('所以：token 计时只当记录用，身份按 30 分钟跟租约走；看到 503 先查有没有 IP 和路由。') +
+				'<br>' + _('「身份常驻续租」开着时，机顶盒不在线就一直续着租约，租约到期也不会掉；机顶盒插回来一秒让路。') +
 				'</div>';
 		};
 
@@ -387,6 +388,10 @@ return view.extend({
 		o.datatype = 'range(0,1440)';
 		o.default = '0';
 		o.depends('token_renew', '1');
+
+		o = stk.option(form.Flag, 'hold_auto', _('身份常驻续租（机顶盒离线时一直挂着）'),
+			_('开着时，机顶盒不在线就让 udhcpc 以前台方式常驻在 br-iptv 上，租约 1800 秒到期自动续，不用再手动点「接管」。机顶盒链路一回来立刻退出并让路；手工点「让路」会暂停它，直到下次手动接管。'));
+		o.default = '1';
 
 		o = stk.option(form.DummyValue, '_tokstat', _('token 状态'));
 		o.rawhtml = true;
