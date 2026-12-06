@@ -54,6 +54,7 @@ function status() {
 
 	return {
 		installed: access(OFFLOAD),
+		config: access('/etc/config/' + CONFIG),
 		running: oafd_running(),
 		saved: access(STATE),
 		flow_offloading: fw('flow_offloading'),
