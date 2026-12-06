@@ -362,9 +362,58 @@ rtp_http_port() {
 
 # 主动探测：用本机 rtp2httpd 当探针，逐个 join，HTTP 200 说明该地址有流。
 # 不依赖机顶盒换台，纯路由器侧完成。
+# 自动识别：从已有频道库、播放列表、台名表里统计出真实在用的 /24 网段和端口，
+# 再用两个抽样地址验证该网段还活着（1 秒超时，最多 2 次探测）。
+derive_port() {
+	{ cat "$(db)" 2>/dev/null | awk 'NF >= 2 && $2 ~ /^[0-9]+$/ { print $2 }'
+	  cat /www/iptv.m3u /www/iptv-scan.m3u /www/iptv-all.m3u 2>/dev/null \
+		| grep -oE '239\.[0-9]+\.[0-9]+\.[0-9]+:[0-9]+' | awk -F: '{ print $NF }'
+	} | sort | uniq -c | sort -rn | awk 'NR == 1 { print $2 }'
+}
+
+derive_nets() {
+	port=$1; lp=$(rtp_http_port); out=""
+	cands=$( { cat "$(db)" 2>/dev/null
+	           cat /www/iptv.m3u /www/iptv-scan.m3u /www/iptv-all.m3u "$NAME_DB" 2>/dev/null; } \
+		| grep -oE '239\.[0-9]+\.[0-9]+\.[0-9]+' \
+		| awk -F. '{ printf "%03d.%03d %s.%s.%s\n", $2, $3, $1, $2, $3 }' \
+		| sort -u | cut -d' ' -f2 )
+	for p in $cands; do
+		ok=0
+		for h in 1 2; do
+			r=$(curl -m 1 -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$lp/rtp/$p.$h:$port" 2>/dev/null)
+			[ "$r" = "200" ] && { ok=1; break; }
+		done
+		[ "$ok" = "1" ] && out="${out}${out:+,}$p"
+	done
+	echo "$out"
+}
+
+do_sweepconf() {
+	lp=$(rtp_http_port)
+	pidof rtp2httpd >/dev/null 2>&1 || { echo "rtp2httpd 没在跑，无法探测"; return 1; }
+	# 正在扫描时探针连接被占满，识别会卡死，直接退出
+	if grep -q '^state=running' "$STATE" 2>/dev/null && pgrep -f 'iptvscan sweep-bg' >/dev/null 2>&1; then
+		echo "正在扫描中，等扫完再识别"; return 1
+	fi
+	port=$(derive_port); [ -n "${port:-}" ] || port=5146
+	nets=$(derive_nets "$port")
+	[ -n "${nets:-}" ] || { echo "没探到活着的网段：检查 br-iptv 线路或先做一次扫描"; return 1; }
+	echo "nets=$nets"
+	echo "port=$port"
+	if [ "${1:-}" = "-w" ]; then
+		uci set iptvscan.main.sweep_nets="$nets"
+		uci set iptvscan.main.sweep_port="$port"
+		uci commit iptvscan
+		echo "已写入 iptvscan 配置"
+	fi
+}
+
 do_sweep() {
 	: > "$SW_HITS"
 	nets=$(sweep_nets); port=$(sweep_port); conc=$(sweep_conc); to=$(sweep_to)
+	case "$nets" in ''|auto) nets=$(derive_nets "$port") ;; esac
+	[ -n "${nets:-}" ] || { write_status failed "没探到活着的网段：先确认 br-iptv 有组播，或手动填网段" 0; return 1; }
 	lp=$(rtp_http_port)
 	pidof rtp2httpd >/dev/null 2>&1 || {
 		write_status failed "rtp2httpd 没在跑：主动探测靠它转发组播" 0; return 1; }
@@ -453,6 +502,7 @@ case "${1:-status}" in
 	scan)    do_scan ;;
 	sweep-bg) ( trap '' HUP; do_sweep ) >/dev/null 2>&1 < /dev/null & echo started ;;
 	sweep)   do_sweep ;;
+	sweepconf) do_sweepconf "${2:-}" ;;
 	sweepcount) do_sweep_count ;;
 	count)   do_count ;;
 	gen)     gen_m3u && reload_rtp2httpd ;;

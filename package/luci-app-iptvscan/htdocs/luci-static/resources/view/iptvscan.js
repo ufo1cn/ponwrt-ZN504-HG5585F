@@ -466,6 +466,32 @@ return view.extend({
 			return '<div class="iptvscan-sweep-live" style="line-height:1.6"></div>';
 		};
 
+		o = s3.option(form.Button, '_sweepconf', _('网段与端口'));
+		o.inputtitle = _('自动识别并填入');
+		o.inputstyle = 'action';
+		o.onclick = function(ev) {
+			ev.preventDefault();
+
+			var btn = ev.currentTarget || ev.target;
+			var old = btn.tagName === 'INPUT' ? btn.value : btn.textContent;
+
+			setBtn(btn, true, _('识别中…'));
+
+			return fs.exec('/usr/sbin/iptvscan', [ 'sweepconf', '-w' ]).then(function(res) {
+				var txt = ((res && (res.stdout || res.stderr)) || '').trim() || _('无输出');
+				var m = /nets=([^\s]*)/.exec(txt);
+				var p = /port=(\d+)/.exec(txt);
+
+				ui.addNotification(null, E('p', {},
+					m ? _('已识别 ') + m[1] + _('，端口 ') + (p ? p[1] : '?') : txt));
+				window.setTimeout(function() { window.location.reload(); }, 1200);
+			}).catch(function(err) {
+				setBtn(btn, false, old);
+				ui.addNotification(null, E('p', {}, _('识别失败：') +
+					(err && err.message ? err.message : err)));
+			});
+		};
+
 		var swTimer = null, swCntTimer = null, swCnt = 0;
 
 		function setSweepLive(html) {
