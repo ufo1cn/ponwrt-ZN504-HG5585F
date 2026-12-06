@@ -40,7 +40,7 @@ mode()     { gdef mode auto; }
 pon()      { v=$(get pon_iface); [ -n "${v:-}" ] || v=$(detect_pon); echo "$v"; }
 biz_vid()  { gdef biz_vid 45; }
 mv_vid()   { gdef mvlan_vid 50; }
-dur()      { gdef duration 60; }
+dur()      { gdef duration 1800; }
 m3u()      { gdef m3u_path /www/iptv-scan.m3u; }
 db()       { gdef db_path /etc/iptvscan-groups.db; }
 
@@ -293,7 +293,7 @@ do_scan() {
 	rm -f "$LOG"
 	tcpdump -i "$dev" -n -s 128 -l 'igmp or (udp and net 239.0.0.0/8)' -c 200000 > "$LOG" 2>/tmp/iptvscan.err &
 	pid=$!
-	# 自动收尾：抓够 DUR 秒，或者连续 45 秒没出现新地址
+	# 自动收尾：抓够 DUR 秒，或者连续 45 秒没出现新地址，或者日志涨到 40 MB（/tmp 是 tmpfs）
 	i=0; last=0; idle=0
 	while [ "$i" -lt "$DUR" ]; do
 		sleep 1; i=$((i + 1))
@@ -304,6 +304,14 @@ do_scan() {
 		if [ "$last" -gt 0 ] && [ "$idle" -ge 45 ]; then
 			write_status running "已见 ${last} 个地址，45 秒无新增，自动收尾…" 0
 			break
+		fi
+		sz=$(wc -c < "$LOG" 2>/dev/null | tr -d ' ')
+		if [ "${sz:-0}" -gt 40000000 ]; then
+			write_status running "日志已 40MB，先收尾解析（防止写满 /tmp）" 0
+			break
+		fi
+		if [ $((i % 15)) -eq 0 ]; then
+			write_status running "抓包中 ${i}/${DUR}s，已见 ${last} 个地址" 0
 		fi
 	done
 	kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
@@ -421,6 +429,70 @@ do_scanconf() {
 		uci set iptvscan.main.sniff_dev="$sn"
 		uci commit iptvscan
 		echo "已写入 iptvscan 配置"
+	fi
+}
+
+# 抓 VLAN 视角：在 PON 口上按 VLAN 分组列出组播数据/IGMP，用来判断 4K 段
+# （239.0.1.x:5110）是不是走另一个 VLAN。用法：iptvscan vlanwatch [秒数]
+do_vlanwatch() {
+	secs=${1:-60}
+	case "$secs" in ''|*[!0-9]*) secs=60 ;; esac
+	pi=$(pon)
+	[ -e "/sys/class/net/$pi" ] || { echo "找不到 PON 口 $pi"; return 1; }
+	cap=/tmp/iptvscan.vlanwatch.txt
+	: > "$cap"
+	echo "在 $pi 上抓 ${secs} 秒，期间请用机顶盒切到 4K 频道（如 401 广东4K超高清）…" >&2
+
+	# 先让本机 join 一个已知台，保证抓包链路是通的（这段是 239.77.x，正常应在组播 VLAN 上）
+	seed=$(head -n1 "$(db)" 2>/dev/null | awk '{ print $1 ":" ($2 == "" || $2 == "-" ? 5146 : $2) }')
+	lp=$(rtp_http_port)
+	[ -n "${seed:-}" ] && curl -m 6 -s -o /dev/null "http://127.0.0.1:$lp/rtp/$seed" 2>/dev/null &
+
+	timeout "$secs" tcpdump -i "$pi" -e -n -c 20000 'igmp or (udp and net 239.0.0.0/8)' > "$cap" 2>/dev/null
+
+	[ -s "$cap" ] || { echo "没抓到帧：$pi 上没有组播/IGMP 流量"; return 1; }
+
+	awk '
+		{
+			v = "-"
+			for (i = 1; i <= NF; i++) if ($i == "vlan") { v = $(i + 1); gsub(/,/, "", v) }
+			if (v == "-") next
+			k = index($0, "239.")
+			if (k == 0) next
+			rest = substr($0, k)
+			if (index($0, "igmp") > 0) {
+				ig[v]++
+				split(rest, b, ".")
+				gn[v "|" b[1] "." b[2] "." b[3]] = 1
+				next
+			}
+			split(rest, a, ".")
+			p = a[5]; sub(/:.*/, "", p)
+			if (p !~ /^[0-9]+$/) next
+			net = a[1] "." a[2] "." a[3]
+			dn[v]++; dg[v "|" net] = 1; dp[v "|" p] = 1
+		}
+		END {
+			for (k in dg) { split(k, x, "|"); pfx[x[1]] = pfx[x[1]] (pfx[x[1]] == "" ? "" : ",") x[2] }
+			for (k in gn) { split(k, y, "|"); gpfx[y[1]] = gpfx[y[1]] (gpfx[y[1]] == "" ? "" : ",") y[2] }
+			for (k in dp) { split(k, z, "|"); pt[z[1]] = pt[z[1]] (pt[z[1]] == "" ? "" : ",") z[2] }
+			for (v in pfx) printf "数据  vlan %-4s %6d 帧   网段 %s   端口 %s\n", v, dn[v], pfx[v], pt[v]
+			for (v in gpfx) printf "IGMP  vlan %-4s %6d 条   网段 %s\n", v, ig[v], gpfx[v]
+		}' "$cap"
+
+	hit=$(awk '
+		{
+			v = "-"
+			for (i = 1; i <= NF; i++) if ($i == "vlan") { v = $(i + 1); gsub(/,/, "", v) }
+			if (v != "-" && index($0, "239.0.1.") > 0) print v
+		}' "$cap" | sort -u | tr '\n' ' ')
+	if [ -n "${hit:-}" ]; then
+		echo
+		echo "4K 段 239.0.1.x 出现在 vlan: ${hit}"
+		echo "如果这里不是组播 VLAN（当前 $(mv_vid)），说明 4K 走独立 VLAN，需要把它也接进 br-iptv"
+	else
+		echo
+		echo "本次没看到 239.0.1.x：确认切到了 4K 频道，或者 4K 本身不在本链路放"
 	fi
 }
 
@@ -636,6 +708,7 @@ case "${1:-status}" in
 	dev)     resolve_dev ;;
 	sniff)   do_sniff ;;
 	scanconf) do_scanconf "${2:-}" ;;
+	vlanwatch) do_vlanwatch "${2:-}" ;;
 	sniff-bg) ( trap '' HUP; do_sniff ) >/dev/null 2>&1 < /dev/null & echo started ;;
 	use-creds) do_use_creds ;;
 	scan-bg) ( trap '' HUP; do_scan ) >/dev/null 2>&1 < /dev/null & echo started ;;

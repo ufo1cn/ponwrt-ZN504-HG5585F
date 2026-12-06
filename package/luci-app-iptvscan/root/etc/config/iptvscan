@@ -23,7 +23,7 @@ config iptvscan 'main'
 	option sniff_dev ''
 	option sniff_sec '45'
 
-	option duration '60'
+	option duration '1800'
 	option m3u_path '/www/iptv.m3u'
 	option db_path '/etc/iptvscan-groups.db'
 	option reload_rtp2httpd '1'

@@ -170,10 +170,10 @@ return view.extend({
 		o.datatype = 'uinteger';
 		o.default = '12';
 
-		o = s.option(form.Value, 'duration', _('抓包时长（秒）'),
-			_('上限。抓包期间用机顶盒遥控逐个换台，每个台停 2 秒以上；连续 45 秒没新地址会自动收尾'));
-		o.datatype = 'uinteger';
-		o.default = '60';
+		o = s.option(form.Value, 'duration', _('抓包时长上限（秒）'),
+			_('上限，不是固定时长。每个台停 2 秒的话，500 个台要 17 分钟左右，填 1800；连续 45 秒没新地址、或日志涨到 40MB 会自动收尾'));
+		o.datatype = 'range(30,7200)';
+		o.default = '1800';
 
 		o = s.option(form.Value, 'm3u_path', _('扫描结果文件（暂存）'), _('扫描只写这里，不会影响 rtp2httpd 正在播的表；要生效去下面「播放列表」点应用'));
 		o.default = '/www/iptv-scan.m3u';
@@ -374,7 +374,7 @@ return view.extend({
 			ev.preventDefault();
 
 			var btn = ev.currentTarget || ev.target;
-			var dur = parseInt(uci.get('iptvscan', 'main', 'duration') || '120', 10) || 120;
+			var dur = parseInt(uci.get('iptvscan', 'main', 'duration') || '1800', 10) || 1800;
 			var t0 = Date.now();
 			var entered = false;
 
