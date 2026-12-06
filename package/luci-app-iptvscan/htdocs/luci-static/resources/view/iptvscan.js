@@ -151,7 +151,7 @@ return view.extend({
 		o.placeholder = 'br-iptv';
 
 		o = s.option(form.Value, 'sniff_sec', _('嗅探时长（秒）'),
-			_('开始嗅探后要在这段时间内重启机顶盒，密码只在认证那一瞬间出现'));
+			_('上限。开始嗅探后在这段时间内重启机顶盒；抓到拨号报文会自动提前结束'));
 		o.datatype = 'uinteger';
 		o.default = '45';
 
@@ -171,7 +171,7 @@ return view.extend({
 		o.default = '12';
 
 		o = s.option(form.Value, 'duration', _('抓包时长（秒）'),
-			_('抓包期间用机顶盒遥控逐个换台，每个台停 2 秒以上；多抓几次会累积补齐'));
+			_('上限。抓包期间用机顶盒遥控逐个换台，每个台停 2 秒以上；连续 45 秒没新地址会自动收尾'));
 		o.datatype = 'uinteger';
 		o.default = '60';
 
@@ -238,6 +238,34 @@ return view.extend({
 			});
 		}
 
+		o = s2.option(form.Button, '_scanconf', _('线路参数'));
+		o.inputtitle = _('自动识别并填入');
+		o.inputstyle = 'action';
+		o.onclick = function(ev) {
+			ev.preventDefault();
+
+			var btn = ev.currentTarget || ev.target;
+			var old = btn.tagName === 'INPUT' ? btn.value : btn.textContent;
+
+			setBtn(btn, true, _('识别中…'));
+
+			return fs.exec('/usr/sbin/iptvscan', [ 'scanconf', '-w' ]).then(function(res) {
+				var txt = ((res && (res.stdout || res.stderr)) || '').trim() || _('无输出');
+				var mv = /mvlan=(\S+)/.exec(txt);
+				var bz = /biz=(\S+)/.exec(txt);
+				var pt = /port=(\d+)/.exec(txt);
+
+				ui.addNotification(null, E('p', {},
+					mv ? _('已识别 组播 VLAN ') + mv[1] + _('、业务 VLAN ') + (bz ? bz[1] : '?') +
+						_('、端口 ') + (pt ? pt[1] : '?') : txt));
+				window.setTimeout(function() { window.location.reload(); }, 1500);
+			}).catch(function(err) {
+				setBtn(btn, false, old);
+				ui.addNotification(null, E('p', {}, _('识别失败：') +
+					(err && err.message ? err.message : err)));
+			});
+		};
+
 		o = s2.option(form.Button, '_probe', _('线路检测'));
 		o.inputtitle = _('检测线路');
 		o.inputstyle = 'action';
@@ -268,7 +296,7 @@ return view.extend({
 		o.onclick = function(ev) {
 			ev.preventDefault();
 			ui.addNotification(null,
-				E('p', {}, _('开始监听 PPPoE，请在 45 秒内把机顶盒断电重启触发重拨；完成后本页自动刷新。')));
+				E('p', {}, _('开始监听 PPPoE，请在 45 秒内把机顶盒断电重启触发重拨；抓到报文会自动提前结束，完成后本页自动刷新。')));
 
 			return fs.exec('/usr/sbin/iptvscan', [ 'sniff-bg' ]).then(function() {
 				var check = function() {

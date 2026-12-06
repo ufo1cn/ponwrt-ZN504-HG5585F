@@ -289,11 +289,23 @@ do_scan() {
 	esac
 	[ -e "/sys/class/net/$dev" ] || { write_status failed "设备 $dev 不存在" 0; return 1; }
 
-	write_status running "抓包中（${DUR}s，$dev），请逐个换台" 0
+	write_status running "抓包中（最多 ${DUR}s，$dev），请逐个换台；连续 45 秒没有新地址会自动收尾" 0
 	rm -f "$LOG"
 	tcpdump -i "$dev" -n -s 128 -l 'igmp or (udp and net 239.0.0.0/8)' -c 200000 > "$LOG" 2>/tmp/iptvscan.err &
 	pid=$!
-	sleep "$DUR"
+	# 自动收尾：抓够 DUR 秒，或者连续 45 秒没出现新地址
+	i=0; last=0; idle=0
+	while [ "$i" -lt "$DUR" ]; do
+		sleep 1; i=$((i + 1))
+		cur=$(grep -oE '239\.[0-9]+\.[0-9]+\.[0-9]+' "$LOG" 2>/dev/null | sort -u | wc -l | tr -d ' ')
+		[ -n "${cur:-}" ] || cur=0
+		if [ "$cur" -le "$last" ]; then idle=$((idle + 1)); else idle=0; fi
+		last=$cur
+		if [ "$last" -gt 0 ] && [ "$idle" -ge 45 ]; then
+			write_status running "已见 ${last} 个地址，45 秒无新增，自动收尾…" 0
+			break
+		fi
+	done
 	kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
 
 	[ -s "$LOG" ] || { write_status failed "没抓到包（$dev）：线路无组播或有流但未 join" 0; return 1; }
@@ -340,15 +352,96 @@ sniff_dev() {
 	if [ -e /sys/class/net/br-iptv ]; then echo br-iptv; else echo "$(pon)"; fi
 }
 
+# 自动识别抓包扫描要用的线路参数：从 pon 口上带 802.1Q 标记的帧反推
+# 组播 VLAN（承载 239.x 数据的那个）、业务 VLAN（IGMP 走的另一个）、组播端口，
+# 顺带把抓包接口定下来。没有机顶盒换台也能测：先借本机 rtp2httpd join 一个已知地址。
+do_scanconf() {
+	pi=$(pon)
+	[ -e "/sys/class/net/$pi" ] || { echo "找不到 PON 口 $pi"; return 1; }
+	raw=br-iptv; [ -e /sys/class/net/br-iptv ] || raw=$pi
+	sn=$raw
+	cap=/tmp/iptvscan.scanconf.txt
+	cap2=/tmp/iptvscan.scanconf.igmp
+	: > "$cap"; : > "$cap2"
+
+	seed=$(head -n1 "$(db)" 2>/dev/null | awk '{ print $1 ":" ($2 == "" || $2 == "-" ? 5146 : $2) }')
+	lp=$(rtp_http_port)
+
+	# 先抓 IGMP（join 报告会同时出现在业务 VLAN 和组播 VLAN 上），再让本机 join 触发一次
+	timeout 6 tcpdump -i "$pi" -e -n -c 40 'vlan and igmp' > "$cap2" 2>/dev/null &
+	tp=$!
+	[ -n "${seed:-}" ] && curl -m 8 -s -o /dev/null "http://127.0.0.1:$lp/rtp/$seed" 2>/dev/null &
+	cp=$!
+	wait "$tp" 2>/dev/null
+
+	# 再抓真正的组播数据，确定组播 VLAN 和端口
+	timeout 6 tcpdump -i "$pi" -e -n -c 300 'vlan and udp and net 239.0.0.0/8' > "$cap" 2>/dev/null
+	kill "$cp" 2>/dev/null
+
+	mv=$(awk '
+		{
+			v = ""
+			for (i = 1; i <= NF; i++) if ($i == "vlan") { v = $(i + 1); gsub(/,/, "", v) }
+			if (v == "") next
+			if ($0 ~ /239\.[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+: UDP/) c[v]++
+		}
+		END { n = 0; for (k in c) if (c[k] > n) { n = c[k]; best = k } print best }' "$cap")
+
+	bz=""
+	if [ -n "${mv:-}" ]; then
+		bz=$(awk -v M="$mv" '
+			{
+				v = ""
+				for (i = 1; i <= NF; i++) if ($i == "vlan") { v = $(i + 1); gsub(/,/, "", v) }
+				if (v == "" || v == M) next
+				c[v]++
+			}
+			END { n = 0; for (k in c) if (c[k] > n) { n = c[k]; best = k } print best }' "$cap2")
+	fi
+
+	if [ -z "${mv:-}" ]; then
+		echo "没抓到组播数据帧：先让机顶盒播一个台，或确认 $pi 上是 IPTV 线路"
+		return 1
+	fi
+
+	prt=$(sed -n 's/.*239\.[0-9.]*\.\([0-9][0-9]*\): UDP.*/\1/p' "$cap" | sort | uniq -c | sort -rn | head -n1 | awk '{ print $2 }')
+	[ -n "${prt:-}" ] || prt=5146
+	[ -n "${bz:-}" ] || bz="$(biz_vid)"
+
+	echo "mvlan=$mv"
+	echo "biz=$bz"
+	echo "port=$prt"
+	echo "raw=$raw"
+	echo "sniff=$sn"
+
+	if [ "${1:-}" = "-w" ]; then
+		uci set iptvscan.main.mvlan_vid="$mv"
+		uci set iptvscan.main.biz_vid="$bz"
+		uci set iptvscan.main.raw_dev="$raw"
+		uci set iptvscan.main.sniff_dev="$sn"
+		uci commit iptvscan
+		echo "已写入 iptvscan 配置"
+	fi
+}
+
 do_sniff() {
 	dev=$(sniff_dev); dur=$(gdef sniff_sec 45); pcap=/tmp/iptvscan.ppp.pcap
 	CRED=/tmp/iptvscan.cred
 	: > "$CRED"
-	write_status running "等待机顶盒重新拨号（${dur}s）：现在给机顶盒断电重启" 0
+	write_status running "等待机顶盒重新拨号（最多 ${dur}s）：现在给机顶盒断电重启" 0
 	rm -f "$pcap"
 	tcpdump -i "$dev" -n -s 0 -c 200 -w "$pcap" 'pppoe' >/dev/null 2>&1 &
 	pid=$!
-	sleep "$dur"
+	# 自动收尾：抓到带账号特征的串就提前结束，不用干等满时长
+	i=0
+	while [ "$i" -lt "$dur" ]; do
+		sleep 2; i=$((i + 2))
+		[ -s "$pcap" ] || continue
+		if tr -c '[:print:]' '\n' < "$pcap" 2>/dev/null | grep -q '@'; then
+			write_status running "已抓到拨号报文，提前解析…" 0
+			break
+		fi
+	done
 	kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
 
 	if [ ! -s "$pcap" ]; then
@@ -542,6 +635,7 @@ case "${1:-status}" in
 	probe)   do_probe ;;
 	dev)     resolve_dev ;;
 	sniff)   do_sniff ;;
+	scanconf) do_scanconf "${2:-}" ;;
 	sniff-bg) ( trap '' HUP; do_sniff ) >/dev/null 2>&1 < /dev/null & echo started ;;
 	use-creds) do_use_creds ;;
 	scan-bg) ( trap '' HUP; do_scan ) >/dev/null 2>&1 < /dev/null & echo started ;;
@@ -559,5 +653,5 @@ case "${1:-status}" in
 	cred)    cat /tmp/iptvscan.cred 2>/dev/null ;;
 	clean)   : > "$(db)"; gen_m3u ;;
 	daemon)  do_daemon ;;
-	*)       echo "用法: $0 apply|probe|dev|sniff|sniff-bg|use-creds|scan-bg|scan|sweep|sweep-bg|sweepconf|publish|m3usum|sweepcount|gen|list|status|cred|clean|daemon" >&2; exit 1 ;;
+	*)       echo "用法: $0 apply|probe|dev|sniff|sniff-bg|scanconf|use-creds|scan-bg|scan|sweep|sweep-bg|sweepconf|publish|m3usum|sweepcount|gen|list|status|cred|clean|daemon" >&2; exit 1 ;;
 esac
