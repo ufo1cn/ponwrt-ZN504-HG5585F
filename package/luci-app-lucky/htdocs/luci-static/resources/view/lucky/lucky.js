@@ -16,8 +16,12 @@ return view.extend({
     checkRunning: function() {
         return fs.exec('/bin/pidof', ['lucky']).then(function(pidRes) {
             if (pidRes.code === 0) return { isRunning: true };
-            return fs.exec('/bin/ash', ['-c', 'ps | grep -q "[l]ucky"']).then(function(grepRes) {
-                return { isRunning: grepRes.code === 0 };
+            // 后备探测走 /bin/ps（ACL 已授权），不再借 /bin/ash 执行管道
+            return fs.exec('/bin/ps', ['-o', 'comm']).then(function(psRes) {
+                var out = (psRes && psRes.stdout) ? psRes.stdout : '';
+                return { isRunning: /(^|\n)lucky\s*$/m.test(out) };
+            }).catch(function() {
+                return { isRunning: false };
             });
         });
     },
