@@ -55,6 +55,8 @@ function status() {
 	return {
 		installed: access(OFFLOAD),
 		config: access('/etc/config/' + CONFIG),
+		ui_oaf: access('/usr/lib/lua/luci/controller/oaf.lua'),
+		disable_hnat: c.get('fwx', 'advanced', 'disable_hnat') ?? '0',
 		running: oafd_running(),
 		saved: access(STATE),
 		flow_offloading: fw('flow_offloading'),
