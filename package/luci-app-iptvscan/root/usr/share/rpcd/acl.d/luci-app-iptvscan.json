@@ -6,6 +6,7 @@
 				"/tmp/iptvscan.status": [ "read" ],
 				"/tmp/iptvscan.log": [ "read" ],
 				"/etc/iptvscan-groups.db": [ "read" ],
+				"/etc/iptvscan-names.db": [ "read" ],
 				"/tmp/iptvscan.cred": [ "read" ],
 				"/www/iptv.m3u": [ "read" ],
 				"/www/iptv-scan.m3u": [ "read" ],
