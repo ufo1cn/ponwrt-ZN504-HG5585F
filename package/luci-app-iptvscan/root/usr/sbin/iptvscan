@@ -27,6 +27,10 @@ LOG=/tmp/iptvscan.log
 NAMES_TMP=/tmp/iptvscan.names
 NAME_DB=/etc/iptvscan-names.db
 SW_HITS=/tmp/iptvscan.sweep.hits
+TOKEN_STAMP=/etc/iptvscan-token
+IDENT_STAMP=/etc/iptvscan-ident
+ORIG_MAC=/etc/iptvscan-origmac
+OFF_SINCE=/tmp/iptvscan-offline-since
 
 MV_NET=iptvscan_mvlan
 MV_DEV=iptvscan_mvlan_dev
@@ -43,6 +47,10 @@ mv_vid()   { gdef mvlan_vid 50; }
 dur()      { gdef duration 1800; }
 m3u()      { gdef m3u_path /www/iptv-scan.m3u; }
 db()       { gdef db_path /etc/iptvscan-groups.db; }
+tk_renew() { gdef token_renew 1; }
+tk_ttl()   { gdef token_ttl 30; }
+id_renew() { gdef ident_renew 1; }
+id_ttl()   { gdef ident_ttl 30; }
 
 write_status() {
 	{ echo "state=$1"; echo "msg=$2"; echo "count=$3"; echo "ts=$(date +%s)"; } \
@@ -275,7 +283,25 @@ gen_m3u() {
 	  print "#EXTINF:-1 tvg-id=\"" g "\" tvg-name=\"" n "\" group-title=\"IPTV\"," n
 	  print "rtp://" g ":" u }' "$DB_PATH" >> "$OUT.tmp"
 	mv "$OUT.tmp" "$OUT"; chmod 644 "$OUT" 2>/dev/null
-	echo "$(wc -l < "$DB_PATH") 组 → $OUT"
+
+	# 单播频道：off 不加；standalone 要求正持有身份（让路后自然消失）；mirror 走旁路
+	fd=$(feed); u=$(uni_db); nu=0
+	if [ "$fd" != "off" ] && [ -s "$u" ]; then
+		ok=0
+		if [ "$fd" = "mirror" ]; then ok=1; elif ip_held; then ok=1; fi
+		if [ "$ok" = "1" ]; then
+			lip=$(lan_ip); rp=$(rtp_http_port)
+			while read -r p; do
+				[ -n "$p" ] || continue
+				h=${p%%/*}
+				{ echo "#EXTINF:-1 tvg-id=\"$h\" group-title=\"单播\",单播 $h"
+				  echo "http://$lip:$rp/rtsp/$p"; } >> "$OUT"
+				nu=$((nu + 1))
+			done < "$u"
+		fi
+	fi
+
+	echo "$(wc -l < "$DB_PATH") 组 + ${nu} 条单播 → $OUT"
 }
 
 do_scan() {
@@ -691,6 +717,338 @@ do_sweep_count() {
 	wc -l < "$SW_HITS" 2>/dev/null | tr -d ' '
 }
 
+# ---- 机顶盒优先：真机顶盒在线时，路由器不占用它的身份 ----
+# 原则：机顶盒正常工作优先；路由器只在机顶盒离线时借用身份，一旦检测到上线立刻让路。
+stb_port()  { v=$(get stb_port);  [ -n "${v:-}" ] || v=lan2; echo "$v"; }
+stb_mac()   { get stb_mac; }
+stb_grace() { v=$(get stb_grace); [ -n "${v:-}" ] || v=60; echo "$v"; }
+
+do_stbstat() {
+	p=$(stb_port); m=$(stb_mac)
+	car=$(cat "/sys/class/net/$p/carrier" 2>/dev/null)
+	case "$car" in
+		''|*[!0-9]*) car=$(cat "/sys/class/net/$p/operstate" 2>/dev/null)
+			case "$car" in up) car=1 ;; *) car=0 ;; esac ;;
+	esac
+
+	if [ "$car" = "0" ]; then
+		echo "state=offline"
+		echo "carrier=0"
+		echo "mac=$m"
+		echo "port=$p"
+		echo "why=端口 $p 无链路（机顶盒断电或拔线）"
+		return 0
+	fi
+
+	found=0
+	if [ -n "$m" ]; then
+		# 只认 master（转发库）里的动态条目；self 条目是我们自己设的 MAC，接管后一定命中，不能算证据
+		bridge fdb show dev "$p" 2>/dev/null | grep -i "$m" | grep -q " master " && found=1
+		if [ "$found" = "0" ]; then
+			ip neigh show dev br-iptv 2>/dev/null | grep -i "$m" \
+				| grep -qE "REACHABLE|STALE|DELAY|PROBE" && found=1
+		fi
+	fi
+
+	echo "carrier=1"
+	echo "mac=$m"
+	echo "port=$p"
+	if [ "$found" = "1" ]; then
+		echo "state=online"
+		echo "why=端口有链路且看到机顶盒 MAC"
+	elif [ -n "$m" ]; then
+		echo "state=unknown"
+		echo "why=端口有链路，但没看到该 MAC（可能接的是别的设备）"
+	else
+		echo "state=unknown"
+		echo "why=端口有链路，未配置 stb_mac 无法判定"
+	fi
+}
+
+ip_held() {	# br-iptv 上是否还挂着非链路本地的地址（=占着机顶盒身份）
+	for a in $(ip -4 -o addr show dev br-iptv 2>/dev/null | awk '{print $4}'); do
+		case "$a" in 169.254.*) ;; *) return 0 ;; esac
+	done
+	return 1
+}
+
+do_release() {
+	save_net	# 删之前先把网段记下来，mirror 模式要用
+	for a in $(ip -4 -o addr show dev br-iptv 2>/dev/null | awk '{print $4}'); do
+		case "$a" in 169.254.*) ;; *) ip addr del "$a" dev br-iptv 2>/dev/null ;; esac
+	done
+	# 只删「带网关」的路由（接管时自己加的那类）。原先按目的网段过滤会漏掉
+	# 183.59.0.0/16 via 10.103.193.1 —— 因为网关是 10.x，被当成了本地网段保留下来。
+	ip route 2>/dev/null | grep " dev br-iptv" | grep " via " \
+		| while read -r r; do ip route del $r 2>/dev/null; done
+	pkill udhcpc 2>/dev/null
+	om=$(cat "$ORIG_MAC" 2>/dev/null)
+	if [ -n "$om" ]; then
+		ip link set dev br-iptv address "$om" 2>/dev/null
+	else
+		rt=$(cat /sys/class/net/lan2/address 2>/dev/null)
+		[ -n "$rt" ] && ip link set dev br-iptv address "$rt" 2>/dev/null
+	fi
+	ip addr add 169.254.50.2/24 dev br-iptv 2>/dev/null
+	ip neigh flush dev br-iptv 2>/dev/null
+	ip route flush cache 2>/dev/null
+	rm -f "$TOKEN_STAMP" "$IDENT_STAMP" 2>/dev/null
+	# 让路后单播条目就不该再出现在播放列表里（gen_m3u 会按 ip_held 判断）
+	gen_m3u >/dev/null 2>&1; reload_rtp2httpd >/dev/null 2>&1
+	echo "released"
+}
+
+do_takeover() {	# 手动接管机顶盒身份（guard 之外的人工决定）
+	m=$(stb_mac)
+	[ -n "${m:-}" ] || { echo "result=fail 没配 stb_mac，不知道该冒充谁"; return 1; }
+	[ -f "$ORIG_MAC" ] || cat /sys/class/net/br-iptv/address > "$ORIG_MAC" 2>/dev/null
+	pkill -f "udhcpc -i br-iptv" 2>/dev/null
+	# 自己带一个 udhcpc 回调脚本，不依赖设备上有没有 /root/udhcp.sh
+	cat > /tmp/iptvscan-udhcp.sh <<'EOS'
+#!/bin/sh
+case "$1" in
+	bound|renew)
+		ip addr add "$ip/$mask" dev "$interface" 2>/dev/null
+		echo "$ip $router" > /tmp/iptvscan-lease ;;
+esac
+EOS
+	chmod +x /tmp/iptvscan-udhcp.sh 2>/dev/null
+	rm -f /tmp/iptvscan-lease
+	ip link set dev br-iptv address "$m" 2>/dev/null
+	sleep 1
+	udhcpc -i br-iptv -q -n -t 10 -T 3 -f -s /tmp/iptvscan-udhcp.sh > /tmp/iptvscan-dhcp.log 2>&1
+	if [ ! -s /tmp/iptvscan-lease ]; then
+		echo "result=fail 没拿到 IPTV 地址（机顶盒身份可能没释放，或接入侧还没认这个 MAC）"
+		tail -n 3 /tmp/iptvscan-dhcp.log 2>/dev/null
+		return 1
+	fi
+	a=$(cut -d' ' -f1 /tmp/iptvscan-lease); gw=$(cut -d' ' -f2 /tmp/iptvscan-lease)
+	# 单播服务器在 183.59.x，借机顶盒的网关走一段
+	ip route replace 183.59.0.0/16 via "$gw" dev br-iptv 2>/dev/null
+	id_stamp; save_net
+	echo "result=ok addr=$a gw=$gw mac=$m"
+}
+
+stb_dhcp_probe() {	# 2 秒内有没有「机顶盒自己在要地址」的包 → 1
+	p=$(stb_port); m=$(stb_mac)
+	[ -n "${m:-}" ] || { echo 0; return; }
+	o=/tmp/iptvscan-dhcp-probe.txt; : > "$o"
+	# 我们持有身份期间不会再跑 udhcpc，所以这个 MAC 上的 DHCP 包只可能来自真机顶盒
+	tcpdump -i "$p" -Q in -n -c 2 -l "udp port 67 and ether src $m" > "$o" 2>/dev/null &
+	pid=$!; sleep 2; kill "$pid" 2>/dev/null
+	[ -s "$o" ] && echo 1 || echo 0
+}
+
+do_guard() {
+	[ "$(gdef stb_guard 1)" = "1" ] || { echo "guard=off"; return 0; }
+	if ip_held; then held=1; else held=0; fi
+	st=$(do_stbstat 2>/dev/null)
+	car=$(echo "$st" | sed -n 's/^carrier=//p')
+	state=$(echo "$st" | sed -n 's/^state=//p')
+
+	# 优先级 1：端口没链路，机顶盒肯定不在了
+	if [ "$car" = "0" ]; then
+		[ -f "$OFF_SINCE" ] || date +%s > "$OFF_SINCE" 2>/dev/null
+		off=$(( $(date +%s) - $(cat "$OFF_SINCE" 2>/dev/null || echo 0) ))
+		g=$(stb_grace)
+		case "$off" in ''|*[!0-9]*) off=0 ;; esac
+		if [ "$held" = "1" ]; then
+			echo "action=hold 机顶盒已断链 ${off}s，路由器继续持有身份"
+		elif [ "$off" -ge "$g" ]; then
+			echo "action=ready 机顶盒离线 ${off}s（≥${g}s），可以接管"
+		else
+			echo "action=wait 机顶盒离线 ${off}s，未满 ${g}s，先别接管"
+		fi
+		return 0
+	fi
+
+	# 优先级 2：链路还在。接管后我们的 MAC 就是机顶盒的 MAC，fdb/ARP/流量都分不出彼此，
+	# 唯一能确认「真机顶盒回来了」的信号，是它自己在发 DHCP 请求（持有时我们不跑 udhcpc）。
+	rm -f "$OFF_SINCE" 2>/dev/null
+	if [ "$held" = "1" ]; then
+		if [ "$(stb_dhcp_probe)" = "1" ]; then
+			do_release >/dev/null
+			save_net
+			write_status idle "机顶盒上线，已让路" 0
+			echo "action=yielded 看到机顶盒在要地址，已让路"
+		else
+						echo "action=hold 链路在但没有机顶盒的 DHCP 动静，继续持有"
+		fi
+		return 0
+	fi
+
+	case "$state" in
+		online) echo "action=none 机顶盒在线，路由器未占身份" ;;
+		*)      echo "action=wait 链路在但认不出机顶盒（可能待机），先不接管" ;;
+	esac
+}
+
+do_guard_bg() {
+	prev=""
+	while :; do
+		out=$(do_guard 2>/dev/null)
+		[ "$out" != "$prev" ] && { logger -t iptvscan "guard: $out"; prev=$out; }
+		sleep 10
+	done
+}
+
+# ---- 单播取流模式：feed=off|standalone|mirror ----
+# off        ：只出组播，单播频道不进播放列表
+# standalone ：路由器接管机顶盒身份（换 MAC + DHCP 拿 IP），自己向 RTSP 服务器取流；机顶盒上线即让路
+# mirror     ：不动机顶盒，只给 br-iptv 另配一个同网段地址，用机顶盒会话里学到的 token 旁路试取
+#              （这条网络很可能按 MAC 绑定，试不通就只剩组播，属预期）
+feed()       { gdef feed standalone; }
+learn_time() { v=$(gdef learn_time 90); case "$v" in ''|*[!0-9]*) v=90 ;; esac; echo "$v"; }
+lan_ip()     { v=$(uci -q get network.lan.ipaddr 2>/dev/null); [ -n "${v:-}" ] || v=192.168.10.1; echo "${v%%/*}"; }
+uni_db()     { gdef unicast_db /etc/iptvscan-unicast; }
+NET_FILE=/etc/iptvscan-net
+
+save_net() {	# 记下当前 IPTV 网段（前三段），供 mirror 配旁路地址用
+	a=$(ip -4 -o addr show dev br-iptv 2>/dev/null | awk '$4 !~ /^169\.254\./ {print $4; exit}')
+	[ -n "${a:-}" ] || return 0
+	echo "$a" | awk -F'[./]' '{print $1"."$2"."$3}' > "$NET_FILE" 2>/dev/null
+}
+
+do_learn() {	# 从机顶盒的 RTSP 会话里学单播地址（token 就在 URL 里）
+	dev=$(sniff_dev); t=$(learn_time); u=$(uni_db); tmp=/tmp/iptvscan-rtsp.raw
+	st=/tmp/iptvscan-learn.state
+	echo "state=running 抓 ${t}s，期间请让机顶盒播放一次要学的单播频道" > "$st"
+	: > "$tmp"
+	# 只抓「去往 554」的方向：那才是机顶盒发出去的 RTSP 请求，很小。
+	# 服务器回的和 interleaved 的 TS 都走「来自 554」，全被这一条滤掉了，不会撑爆 /tmp。
+	# （曾用 ip[2:2] < 800 想滤掉数据包，结果把带 1.4KB token 的 DESCRIBE 自己也滤了）
+	tcpdump -i "$dev" -n -A -s 0 -l 'tcp dst port 554' -c 20000 > "$tmp" 2>/dev/null &
+	pid=$!; i=0; prev=0; idle=0
+	while [ "$i" -lt "$t" ]; do
+		sleep 1; i=$((i + 1))
+		sz=$(wc -c < "$tmp" 2>/dev/null); [ -n "${sz:-}" ] || sz=0
+		# 用文件大小判断有没有新东西，别用 grep 扫全文（大文件每扫一次要好几秒）
+		if [ "$sz" -gt "$prev" ]; then prev=$sz; idle=0; else idle=$((idle + 1)); fi
+		[ "$prev" -gt 0 ] && [ "$idle" -ge 15 ] && break
+		[ "$sz" -gt 20000000 ] && break
+	done
+	kill "$pid" 2>/dev/null
+	tr -d '\r' < "$tmp" | grep -aoE 'rtsp://[^ ]+' \
+		| sed 's#^rtsp://##' | cut -d' ' -f1 | sed 's#:554/#/#' | sort -u > /tmp/iptvscan-learned
+	rm -f "$tmp"
+	n_new=$(wc -l < /tmp/iptvscan-learned 2>/dev/null | tr -d ' ')
+	[ -n "${n_new:-}" ] || n_new=0
+	{ [ -f "$u" ] && cat "$u"; cat /tmp/iptvscan-learned; } 2>/dev/null \
+		| awk 'NF && !seen[$0]++' | tail -n 30 > "$u.tmp"
+	mv "$u.tmp" "$u" 2>/dev/null; chmod 600 "$u" 2>/dev/null
+	n_all=$(wc -l < "$u" 2>/dev/null | tr -d ' ')
+	[ -n "${n_all:-}" ] || n_all=0
+	echo "state=done 本次学到 ${n_new} 条，库里共 ${n_all} 条" > "$st"
+	echo "learned=$n_new total=$n_all db=$u"
+}
+
+do_learn_bg() {
+	( trap '' HUP; do_learn ) >/tmp/iptvscan-learn.log 2>&1 < /dev/null &
+	echo "学习已在后台启动，抓包 $(learn_time) 秒"
+}
+
+do_fetch() {	# $1=host/path（可省，默认库里第一条）
+	p="${1:-}"
+	[ -n "$p" ] || p=$(head -n 1 "$(uni_db)" 2>/dev/null)
+	[ -n "${p:-}" ] || { echo "result=none 库里还没有单播地址，先学一次"; return 1; }
+	rp=$(rtp_http_port)
+	r=$(curl -m 12 -s -o /dev/null -w "%{http_code} %{size_download}" "http://127.0.0.1:$rp/rtsp/$p" 2>/dev/null)
+	code=${r%% *}; size=${r##* }
+	case "$code" in 200) verdict="通，有流" ;; 503) verdict="服务器拒绝（503，token 或身份不对）" ;;
+		000) verdict="连不上（没有可用出口地址）" ;; *) verdict="异常 $code" ;; esac
+	echo "path=$p code=$code size=${size:-0} verdict=$verdict"
+}
+
+do_mirror() {	# 旁路试取：不动机顶盒的 MAC 和 IP，另配一个同网段地址
+	net=$(cat "$NET_FILE" 2>/dev/null)
+	# 没记录过网段就从事后学到的地址里反推（token 里带着机顶盒当时用的 IP）
+	[ -n "${net:-}" ] || net=$(grep -aoE '10\.[0-9]+\.[0-9]+\.[0-9]+' "$(uni_db)" 2>/dev/null \
+		| head -n 1 | awk -F. '{print $1"."$2"."$3}')
+	[ -n "${net:-}" ] || { echo "result=none 还推不出 IPTV 网段：先学一次地址，或 uci set iptvscan.main.mirror_ip=10.103.193.200"; return 1; }
+	addr=$(gdef mirror_ip "")
+	[ -n "${addr:-}" ] || addr=$(echo "$net" | awk -F. '{print $1"."$2"."$3".200"}')
+	gw=$(echo "$net" | awk -F. '{print $1"."$2"."$3".1"}')
+	echo "net=$net addr=$addr gw=$gw"
+	ip addr show dev br-iptv 2>/dev/null | grep -q " $addr/" || ip addr add "$addr/24" dev br-iptv 2>/dev/null
+	# 单播服务器在 183.59.x，不在 IPTV 网段内，得借机顶盒的网关走一段
+	ip route replace 183.59.0.0/16 via "$gw" dev br-iptv 2>/dev/null
+	ip neigh show dev br-iptv | grep "$gw" || ping -c 1 -W 2 "$gw" >/dev/null 2>&1
+	echo "gw_state=$(ip neigh show "$gw" dev br-iptv 2>/dev/null | awk '{print $NF}')"
+	gs=$(ip neigh show "$gw" dev br-iptv 2>/dev/null | awk '{print $NF}')
+	case "${gs:-}" in
+		REACHABLE|STALE|DELAY|PROBE) ;;
+		*)
+			echo "verdict=网关不答 ARP，接入侧按 MAC（或端口、账号）绑定，旁路取流走不通"
+			ip addr del "$addr/24" dev br-iptv 2>/dev/null
+			ip route del 183.59.0.0/16 dev br-iptv 2>/dev/null
+			return 1 ;;
+	esac
+	do_fetch "${1:-}"
+}
+
+do_feedstat() {
+	fd=$(feed); u=$(uni_db); n=0
+	[ -f "$u" ] && n=$(wc -l < "$u" | tr -d ' ')
+	st=$(do_stbstat 2>/dev/null); state=$(echo "$st" | sed -n 's/^state=//p')
+	if ip_held; then held=1; save_net; else held=0; fi
+	echo "feed=$fd"
+	echo "stb=$state held=$held"
+	echo "learned=$n db=$u"
+	[ -s /tmp/iptvscan-learn.state ] && echo "learn=$(cat /tmp/iptvscan-learn.state)"
+	case "$fd" in
+		off) echo "unicast=off 只出组播" ;;
+		standalone)
+			if [ "$held" = "1" ]; then echo "unicast=on 已持有身份，单播会进播放列表"
+			else echo "unicast=standby 未持有身份（机顶盒在线或还没接管），单播不进列表"; fi ;;
+		mirror)
+			echo "unicast=trial 旁路试取：用 $(cat "$NET_FILE" 2>/dev/null || echo 未记录) 网段加地址 $(gdef mirror_ip 200)" ;;
+	esac
+}
+
+# ---- 单播取流（A 模式）的两条计时：token 时效、借来的身份时效 ----
+# token：每次从门户/EPG 换到新 RTSP 地址写一次；身份：每次接管成功（拿到 IPTV 地址）写一次。
+tk_stamp() { date +%s > "$TOKEN_STAMP" 2>/dev/null; }
+id_stamp() { date +%s > "$IDENT_STAMP" 2>/dev/null; }
+
+ttl_stat() {	# $1=renew(0/1)  $2=ttl(分钟)  $3=时间戳文件
+	rn=$1; ttl=$2; f=$3; now=$(date +%s)
+	case "$rn" in 0|1) ;; *) rn=1 ;; esac
+	case "$ttl" in ''|*[!0-9]*) ttl=30 ;; esac
+	[ "$ttl" -lt 1 ] && ttl=1
+	ts=$(cat "$f" 2>/dev/null)
+	case "$ts" in ''|*[!0-9]*) ts=0 ;; esac
+	if [ "$ts" -gt 0 ]; then age=$(( (now - ts) / 60 )); rem=$(( ttl - age ))
+	else age=-1; rem=-1; fi
+	due=0
+	[ "$rn" = "1" ] && [ "$age" -ge 0 ] && [ "$age" -ge "$ttl" ] && due=1
+	echo "renew=$rn"
+	echo "ttl=$ttl"
+	echo "ts=$ts"
+	echo "age=$age"
+	echo "remain=$rem"
+	echo "due=$due"
+}
+
+do_tokstat() { ttl_stat "$(tk_renew)" "$(tk_ttl)" "$TOKEN_STAMP"; }
+do_idstat()  { ttl_stat "$(id_renew)" "$(id_ttl)" "$IDENT_STAMP"; }
+
+do_timer() {	# $1=token|ident  $2=stat|touch|clear
+	case "$1" in
+		ident) f=$IDENT_STAMP ;;
+		*)     f=$TOKEN_STAMP ;;
+	esac
+	case "$2" in
+		touch) date +%s > "$f" 2>/dev/null ;;
+		clear) rm -f "$f" ;;
+	esac
+	case "$1" in
+		ident) do_idstat ;;
+		*)     do_tokstat ;;
+	esac
+}
+
+do_token() { do_timer token "${1:-stat}"; }
+
 do_daemon() {
 	while :; do
 		iv=$(get interval); [ -n "${iv:-}" ] || iv=0
@@ -719,6 +1077,20 @@ case "${1:-status}" in
 	publish) do_publish ;;
 	m3usum)  do_m3usum ;;
 	sweepcount) do_sweep_count ;;
+	tokstat) do_tokstat ;;
+	token)   do_token "${2:-}" ;;
+	ident)   do_timer ident "${2:-}" ;;
+	identstat) do_idstat ;;
+	stbstat) do_stbstat ;;
+	guard)   do_guard ;;
+	guard-bg) do_guard_bg ;;
+	release) do_release ;;
+	takeover) do_takeover ;;
+	learn)   do_learn ;;
+	learn-bg) do_learn_bg ;;
+	fetch)   do_fetch "${2:-}" ;;
+	mirror)  do_mirror "${2:-}" ;;
+	feedstat) do_feedstat ;;
 	count)   do_count ;;
 	gen)     gen_m3u && reload_rtp2httpd ;;
 	list)    cat "$(db)" ;;
@@ -726,5 +1098,5 @@ case "${1:-status}" in
 	cred)    cat /tmp/iptvscan.cred 2>/dev/null ;;
 	clean)   : > "$(db)"; gen_m3u ;;
 	daemon)  do_daemon ;;
-	*)       echo "用法: $0 apply|probe|dev|sniff|sniff-bg|scanconf|use-creds|scan-bg|scan|sweep|sweep-bg|sweepconf|publish|m3usum|sweepcount|gen|list|status|cred|clean|daemon" >&2; exit 1 ;;
+	*)       echo "用法: $0 apply|probe|dev|sniff|sniff-bg|scanconf|use-creds|scan-bg|scan|sweep|sweep-bg|sweepconf|publish|m3usum|sweepcount|tokstat|token|ident|identstat|stbstat|guard|guard-bg|release|takeover|learn|learn-bg|fetch|mirror|feedstat|gen|list|status|cred|clean|daemon" >&2; exit 1 ;;
 esac

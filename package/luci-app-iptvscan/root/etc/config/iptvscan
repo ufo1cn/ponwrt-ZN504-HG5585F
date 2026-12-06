@@ -36,3 +36,22 @@ config iptvscan 'main'
 	option sweep_port '5146'
 	option sweep_conc '3'
 	option sweep_timeout '2'
+
+	# 单播取流模式：off 只出组播 / standalone 接管身份自己取流 / mirror 旁路试取
+	option feed 'standalone'
+	option learn_time '90'
+	option mirror_ip ''
+	option unicast_db '/etc/iptvscan-unicast'
+
+	# 机顶盒优先：真机顶盒在线时路由器不占用它的身份，检测到上线立刻让路
+	option stb_guard '1'
+	option stb_port 'lan2'
+	option stb_mac ''
+	option stb_grace '60'
+
+	# 4K 单播取流（A 模式）续期：token 与借用身份各算一条，两条都在到期前重取
+	# 实测：token 至少能撑 26 分钟；借来的身份约 30 分钟掉一次（DHCP 租约 1800 秒）
+	option token_renew '1'
+	option token_ttl '30'
+	option ident_renew '1'
+	option ident_ttl '30'
