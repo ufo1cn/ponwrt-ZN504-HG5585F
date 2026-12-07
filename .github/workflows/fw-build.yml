@@ -755,26 +755,23 @@ jobs:
           mkdir -p "$d"
           {
             echo "# PonWrt 在线源（board=$board，内核指纹=${hash:-unknown}）"
-            if [ -n "$kmod" ]; then
+            # 分流原则（每层只留一个源，避免同一包被两个源以不同内容提供）：
+            #   内核层 kmod —— 体积小，走 Gitee 快照，索引拉取快
+            #   共享层 用户态包 —— 有大包（tailscale 10MB 级别），只走 GitHub：
+            #     Gitee 匿名 raw 对超过阈值的大文件直接 403（large file require login for access）
+            if [ -n "$kmodm" ]; then
+              echo "# 内核层：kmod / kernel 与本机内核配置成对，勿跨内核安装（Gitee 快照）"
+              echo "$kmodm/common/packages.adb"
+              for c in $caps; do echo "$kmodm/$c/packages.adb"; done
+            elif [ -n "$kmod" ]; then
               echo "# 内核层：kmod / kernel 与本机内核配置成对，勿跨内核安装"
               echo "$kmod/common/packages.adb"
               for c in $caps; do echo "$kmod/$c/packages.adb"; done
             fi
             if [ -n "$base" ]; then
-              echo "# 共享层：与内核无关的用户态包"
+              echo "# 共享层：与内核无关的用户态包（含大包，走 GitHub）"
               echo "$base/common/packages.adb"
               for c in $caps; do echo "$base/$c/packages.adb"; done
-            fi
-            if [ -n "$kmodm" ] || [ -n "$mirror" ]; then
-              echo "# 国内镜像（Gitee 只读快照，与上面同内容同签名）"
-            fi
-            if [ -n "$kmodm" ]; then
-              echo "$kmodm/common/packages.adb"
-              for c in $caps; do echo "$kmodm/$c/packages.adb"; done
-            fi
-            if [ -n "$mirror" ]; then
-              echo "$mirror/common/packages.adb"
-              for c in $caps; do echo "$mirror/$c/packages.adb"; done
             fi
           } > "$d/90-ponwrt-apk-repo.list"
           echo "ponwrt: apk 源已生成（$board，caps=${caps:-common}，内核层=${kmod:-无}）"
